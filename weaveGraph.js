@@ -486,8 +486,8 @@ export class WeaveGraph {
   // `v` (any vertex within a multi-vertex nesting site has the same effect).
   // The new polygon always uses the site's flanking apexes plus all of its
   // existing nesting vertices as its first (k+2) vertices, where k is the
-  // site's length; the remaining n-(k+2) vertices are freshly created via
-  // the chord-ratio construction, EXCEPT for two special cases:
+  // site's length; the remaining n-(k+2) vertices are freshly created
+  // (seeding.js gives them positions), EXCEPT for two special cases:
   //   n == k+2  : no fresh vertices - the two flanking apexes become
   //               directly adjacent via one new edge (generalizes the old
   //               "triangle cell = insert an edge between the two apexes").

@@ -10,6 +10,7 @@ import { test, describe } from "node:test";
 import assert from "node:assert/strict";
 import { WeaveGraph } from "./weaveGraph.js";
 import { SeededPositions } from "./testSupport.js";
+import { seedPlacementPositions } from "./seeding.js";
 
 // ---- shared helpers ---------------------------------------------------
 
@@ -217,36 +218,67 @@ describe("deletion", () => {
   });
 });
 
-// ---- chord-ratio construction (seeding.js geometry) ----------------------
+// ---- seeding fresh polygon vertices (seeding.js geometry) -----------------
 
-describe("chord-ratio seeding construction", () => {
-  test("R(n) matches known regular-polygon diagonal/edge ratios", () => {
-    const ratioFor = (n) => Math.sin((3 * Math.PI) / n) / Math.sin(Math.PI / n);
-    assert.ok(Math.abs(ratioFor(4) - 1) < 1e-9); // square
-    assert.ok(Math.abs(ratioFor(5) - (1 + Math.sqrt(5)) / 2) < 1e-9); // golden ratio
-    assert.ok(Math.abs(ratioFor(6) - 2) < 1e-9); // hexagon
+describe("seeding fresh polygon vertices", () => {
+  const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
+  const regular = (n) =>
+    Array.from({ length: n }, (_, i) => {
+      const r = 1 / (2 * Math.sin(Math.PI / n));
+      return { x: r * Math.cos((2 * Math.PI * i) / n), y: r * Math.sin((2 * Math.PI * i) / n), z: 0 };
+    });
+
+  test("a chain that is part of a regular polygon is completed exactly", () => {
+    for (const n of [4, 5, 6, 7, 8]) {
+      const poly = regular(n);
+      for (let m = 3; m < n; m++) {
+        const { mid } = seedPlacementPositions(poly.slice(0, m), n - m, 0);
+        mid.forEach((p, i) => assert.ok(dist(p, poly[m + i]) < 1e-9, `n=${n} m=${m} vertex ${i}`));
+      }
+    }
   });
 
-  test("seeded chord A->D is exactly parallel to B->C for every generated mid-vertex", () => {
+  test("fresh edges are one unit long however the chain is bent", () => {
+    // a hexagon's worth of chain (120 degree corner), tilted out of the
+    // plane and unevenly spaced, asked to carry polygons of other sizes
+    const chain = [
+      { x: 1.1, y: 0, z: 0.3 },
+      { x: 0, y: 0, z: 0 },
+      { x: -0.45, y: 0.8, z: -0.2 },
+    ];
+    for (const n of [4, 5, 6, 7, 8]) {
+      const { mid } = seedPlacementPositions(chain, n - 3, 0);
+      for (let i = 0; i + 1 < mid.length; i++) {
+        assert.ok(Math.abs(dist(mid[i], mid[i + 1]) - 1) < 1e-9, `n=${n} fresh edge ${i}`);
+      }
+      // the two edges joining the fresh vertices to the chain can't be
+      // exact, but stay near a unit (chord-ratio seeding gave 0.6 to 3.4 on curved meshes)
+      const joinA = dist(chain[2], mid[0]);
+      const joinB = dist(mid[mid.length - 1], chain[0]);
+      assert.ok(joinA > 0.7 && joinA < 1.3 && joinB > 0.7 && joinB < 1.3, `n=${n} joining edges ${joinA}, ${joinB}`);
+    }
+  });
+
+  test("a placement through the graph gets unit edges between its fresh vertices", () => {
     const { g, p, hexVerts } = seedHex();
     const record = place(g, p, hexVerts[0], 7);
-    const loopVerts = [record.u, ...record.siteVerts, record.w, ...record.midVerts];
-    const pts = loopVerts.map((id) => p.positions.get(id));
-    const n = loopVerts.length;
-    for (let i = 0; i < n - 3; i++) {
-      const A = pts[i],
-        B = pts[i + 1],
-        C = pts[i + 2],
-        D = pts[i + 3];
-      const BC = { x: C.x - B.x, y: C.y - B.y, z: C.z - B.z };
-      const AD = { x: D.x - A.x, y: D.y - A.y, z: D.z - A.z };
-      const cross = Math.hypot(
-        BC.y * AD.z - BC.z * AD.y,
-        BC.z * AD.x - BC.x * AD.z,
-        BC.x * AD.y - BC.y * AD.x
-      );
-      assert.ok(cross < 1e-9, `chord ${i} not parallel (cross=${cross})`);
+    const fresh = record.midVerts.map((id) => p.positions.get(id));
+    assert.ok(fresh.length >= 2);
+    for (let i = 0; i + 1 < fresh.length; i++) {
+      const d = dist(fresh[i], fresh[i + 1]);
+      assert.ok(Math.abs(d - 1) < 1e-9, `fresh edge ${i}: ${d}`);
     }
+  });
+
+  test("a collinear chain still yields finite positions", () => {
+    const chain = [
+      { x: 0, y: 0, z: 0 },
+      { x: 1, y: 0, z: 0 },
+      { x: 2, y: 0, z: 0 },
+    ];
+    const { mid } = seedPlacementPositions(chain, 2, 0);
+    assert.equal(mid.length, 2);
+    for (const q of mid) assert.ok(Number.isFinite(q.x) && Number.isFinite(q.y) && Number.isFinite(q.z));
   });
 });
 

@@ -19,6 +19,10 @@
 // There are no colliders (no self-contact yet); plates get their mass from
 // setAdditionalMassProperties.
 //
+// A world built from a freshly edited state does not start at its true
+// constraints: plate lengths and the swerve lock are eased in over the
+// first frames (see advanceEase).
+//
 // The strip state stays the hand-off point: after every step, node
 // positions and width vectors are written back from plate poses, so
 // crossingPosition, rendering, saving and edit reconciliation all work
@@ -33,9 +37,12 @@ export const DEFAULT_RAPIER_PARAMS = {
   iterations: 8, // Rapier solver iterations per step (more = joints hold better)
   curlStiffness: 1, // 0..1, log-mapped motor stiffness around the plate's X;
   // softer lets strips buckle between crossings instead of the sheet doming
-  twistStiffness: 1, // 0..1, log-mapped motor stiffness around the plate's Y
+  twistStiffness: 1, // 0..1, log-mapped motor stiffness around the plate's Y,
+  // then scaled by TWIST_OVER_CURL
   damping: 0.1, // fraction of velocity removed per step; 0.5 and up settles
   // too slowly to see a pentagon dome within seconds
+  easeFrames: 30, // steps over which a rebuilt world eases from the state it
+  // was handed to its true constraints (see advanceEase); 0 turns easing off
   settleLog10: -4, // the weave counts as settled (and stops stepping) once no
   // node moves more than 10^settleLog10 per frame; read by main.js, not Rapier
 };
@@ -57,6 +64,16 @@ export function initRapier() {
 export function motorStiffnessFor(x) {
   return 10 ** (2 + 2 * Math.min(Math.max(x, 0), 1));
 }
+
+// How much stiffer twist is than curl at the same slider setting. A ribbon
+// curls freely but can only twist by stretching its edges, so the mesh
+// should take up curvature as curl. With the two equal the solver splits it
+// evenly and spans settle visibly twisted. Measured over 24 random
+// 10-placement sessions, the worst span's twist at rest has median 41
+// degrees at ratio 1, 29 at 10 and 19 at 30, while the worst strip-joint
+// stretch goes 0.13%, 0.22%, 0.26% and curl kinks sharpen: the stiffer
+// twist is, the more the other constraints give instead.
+export const TWIST_OVER_CURL = 10;
 
 // Fraction of velocity removed per step -> Rapier damping coefficient
 // (Rapier scales velocity by 1 / (1 + dt * d) each step).
@@ -108,6 +125,16 @@ function quatFromFrame(X, Y, Z) {
   return { x, y, z, w };
 }
 
+const quatConj = (q) => ({ x: -q.x, y: -q.y, z: -q.z, w: q.w });
+function quatMul(a, b) {
+  return {
+    x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+    y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+    z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+    w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+  };
+}
+
 // Local vector v rotated by unit quaternion q.
 function rotate(q, v) {
   const { x, y, z, w } = q;
@@ -130,13 +157,14 @@ function segmentFrame(state, st, j) {
   const wd = dot(w, Y);
   const X = normalize([w[0] - wd * Y[0], w[1] - wd * Y[1], w[2] - wd * Y[2]], normalize(cross(Y, [0, 0, 1]), [1, 0, 0]));
   const Z = cross(X, Y);
-  return { center: [(pa[0] + pb[0]) / 2, (pa[1] + pb[1]) / 2, (pa[2] + pb[2]) / 2], X, Y, Z };
+  const length = Math.hypot(pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]);
+  return { center: [(pa[0] + pb[0]) / 2, (pa[1] + pb[1]) / 2, (pa[2] + pb[2]) / 2], X, Y, Z, length };
 }
 
 function configureSprings(weave, handle, params) {
   const raw = weave.world.impulseJoints.raw;
   const curl = motorStiffnessFor(params.curlStiffness);
-  const twist = motorStiffnessFor(params.twistStiffness);
+  const twist = TWIST_OVER_CURL * motorStiffnessFor(params.twistStiffness);
   raw.jointConfigureMotorModel(handle, RAPIER.JointAxis.AngX, RAPIER.MotorModel.AccelerationBased);
   raw.jointConfigureMotorModel(handle, RAPIER.JointAxis.AngY, RAPIER.MotorModel.AccelerationBased);
   // critically damped springs
@@ -151,7 +179,7 @@ function platePoint(state, stripId, s) {
   let u = (s - st.sStart) / st.h;
   if (st.closed) u = ((u % segs) + segs) % segs;
   const j = Math.min(Math.max(Math.floor(u), 0), segs - 1);
-  return { j, y: (u - j - 0.5) * st.h };
+  return { j, f: u - j - 0.5 };
 }
 
 // Build a Rapier world for `model` from `state` (a reconciled strip state).
@@ -160,7 +188,10 @@ export function createWeave(model, state, params, stripParams) {
   const world = new RAPIER.World({ x: 0, y: 0, z: 0 });
   world.timestep = DT;
   world.numSolverIterations = params.iterations;
-  const weave = { world, model, state, plates: [], springJoints: [] };
+  // halfLen[i][j]: current half-length of plate j of strip i (see easing)
+  const weave = { world, model, state, plates: [], springJoints: [], halfLen: [], ease: null };
+  const easeFrames = params.easeFrames ?? 0;
+  const ease = { frame: 0, frames: easeFrames, plates: [], joints: [], pins: [] };
 
   const damp = dampingFor(params.damping);
   const W = stripParams.width;
@@ -176,8 +207,14 @@ export function createWeave(model, state, params, stripParams) {
       z: (PLATE_MASS * (W * W + h * h)) / 12,
     };
     const bodies = [];
+    const halfLen = new Float64Array(segs).fill(h / 2);
+    weave.halfLen.push(halfLen);
     for (let j = 0; j < segs; j++) {
       const f = segmentFrame(state, st, j);
+      if (easeFrames > 0 && f.length > 1e-9 && Math.abs(f.length - h) > EASE_MIN_STRETCH * h) {
+        halfLen[j] = f.length / 2;
+        ease.plates.push({ halfLen, j, from: f.length / 2, to: h / 2 });
+      }
       const desc = RAPIER.RigidBodyDesc.dynamic()
         .setTranslation(f.center[0], f.center[1], f.center[2])
         .setRotation(quatFromFrame(f.X, f.Y, f.Z))
@@ -195,17 +232,36 @@ export function createWeave(model, state, params, stripParams) {
   const locked = M.LinX | M.LinY | M.LinZ | M.AngZ;
   state.strips.forEach((st, i) => {
     const bodies = weave.plates[i];
+    const halfLen = weave.halfLen[i];
     const h = st.h;
     const pairs = st.closed ? bodies.length : bodies.length - 1;
     for (let j = 0; j < pairs; j++) {
+      const jb = (j + 1) % bodies.length;
       const a = bodies[j];
-      const b = bodies[(j + 1) % bodies.length];
-      const data = RAPIER.JointData.generic({ x: 0, y: h / 2, z: 0 }, { x: 0, y: -h / 2, z: 0 }, { x: 1, y: 0, z: 0 }, locked);
+      const b = bodies[jb];
+      const data = RAPIER.JointData.generic({ x: 0, y: halfLen[j], z: 0 }, { x: 0, y: -halfLen[jb], z: 0 }, { x: 1, y: 0, z: 0 }, locked);
       const joint = world.createImpulseJoint(data, a, b, true);
       // A closed strip on a non-orientable mesh comes back with its width
       // vector flipped across the seam; let that joint rest half-twisted.
-      if (j === bodies.length - 1 && dot(rotate(a.rotation(), [1, 0, 0]), rotate(b.rotation(), [1, 0, 0])) < 0) {
-        joint.setFrameX2({ x: 0, y: 1, z: 0, w: 0 });
+      const seam = j === bodies.length - 1 && dot(rotate(a.rotation(), [1, 0, 0]), rotate(b.rotation(), [1, 0, 0])) < 0;
+      const base = seam ? { x: 0, y: 1, z: 0, w: 0 } : { x: 0, y: 0, z: 0, w: 1 };
+      if (seam) joint.setFrameX2(base);
+      // Swerve the state arrives with (new material is laid along a seeded
+      // curve): the rotation about Z that the lock would otherwise remove
+      // in a single step.
+      let swerve = 0;
+      if (easeFrames > 0) {
+        const q = quatMul(quatMul(quatConj(a.rotation()), b.rotation()), base);
+        swerve = 2 * Math.atan2(q.z, q.w);
+        if (swerve > Math.PI) swerve -= 2 * Math.PI;
+        if (swerve < -Math.PI) swerve += 2 * Math.PI;
+        if (Math.abs(swerve) < EASE_MIN_SWERVE) swerve = 0;
+      }
+      const lengthEased = halfLen[j] !== h / 2 || halfLen[jb] !== h / 2;
+      if (swerve !== 0 || lengthEased) {
+        const e = { joint, halfLen, ja: j, jb, base, swerve };
+        ease.joints.push(e);
+        if (swerve !== 0) joint.setFrameX2(swerveFrame(base, swerve));
       }
       configureSprings(weave, joint.handle, params);
       weave.springJoints.push(joint.handle);
@@ -217,10 +273,11 @@ export function createWeave(model, state, params, stripParams) {
     if (c.passes.length !== 2) continue;
     const [A, B] = c.passes.map((pass, k) => {
       const s = state.passS[2 * c.index + k];
-      const { j, y } = platePoint(state, pass.strip, s);
+      const { j, f } = platePoint(state, pass.strip, s);
       const body = weave.plates[pass.strip][j];
+      const halfLen = weave.halfLen[pass.strip];
       const q = body.rotation();
-      return { body, y, Y: rotate(q, [0, 1, 0]), Z: rotate(q, [0, 0, 1]) };
+      return { body, f, j, halfLen, y: f * 2 * halfLen[j], Y: rotate(q, [0, 1, 0]), Z: rotate(q, [0, 0, 1]) };
     });
     if (A.body === B.body) continue;
     // Direction from pass A toward pass B, by the over/under rule: pass A
@@ -240,8 +297,13 @@ export function createWeave(model, state, params, stripParams) {
       { x: 0, y: 0, z: 1 },
       { x: 0, y: 0, z: dot(A.Z, B.Z) < 0 ? -1 : 1 },
     );
-    world.createImpulseJoint(data, A.body, B.body, true);
+    const pin = world.createImpulseJoint(data, A.body, B.body, true);
+    const st = state.strips;
+    if (A.halfLen[A.j] !== st[c.passes[0].strip].h / 2 || B.halfLen[B.j] !== st[c.passes[1].strip].h / 2) {
+      ease.pins.push({ joint: pin, A, B, zA: (sideA * T) / 2, zB: (sideB * T) / 2 });
+    }
   }
+  if (ease.plates.length || ease.joints.length) weave.ease = ease;
 
   readBack(weave);
   return weave;
@@ -263,10 +325,54 @@ export function setWeaveParams(weave, params) {
 // Advance one frame and write plate poses back into the strip state.
 // Returns how far the fastest node moved, so the caller can tell when the
 // weave has settled. (Plate velocities are no use for that: they keep a
-// floor of solver jitter long after the shape has stopped changing.)
+// floor of solver jitter long after the shape has stopped changing.) While
+// the world is still easing in it reports Infinity: easing starts from
+// rest, so its first frames can be quieter than any settle threshold.
 export function stepWeave(weave, params) {
-  for (let k = 0; k < params.stepsPerFrame; k++) weave.world.step();
-  return readBack(weave);
+  const easing = weave.ease !== null;
+  for (let k = 0; k < params.stepsPerFrame; k++) {
+    if (weave.ease) advanceEase(weave);
+    weave.world.step();
+  }
+  const moved = readBack(weave);
+  return easing ? Infinity : moved;
+}
+
+// Easing. A state fresh from an edit breaks the hard constraints wherever
+// material is new: a new span is one unit of material laid along a seeded
+// curve that is rarely one unit long (0.6 to 2.1 measured), and the seeded
+// curve swerves. Handing that to the solver as it stands makes it close
+// every gap in one step, and the kick crumples the neighbourhood into
+// twisted shapes that never relax. Instead the world starts out exactly as
+// seeded - plates as long as their segments, strip joints resting at the
+// seeded swerve - and both are eased to their true values (plate length h,
+// swerve 0) over the first params.easeFrames steps. An edit made before
+// the easing has finished simply starts it again from wherever the plates
+// are by then.
+const EASE_MIN_STRETCH = 0.002; // fraction of h; below this a plate is just h
+const EASE_MIN_SWERVE = 0.002; // radians
+
+function swerveFrame(base, angle) {
+  return quatMul(base, { x: 0, y: 0, z: -Math.sin(angle / 2), w: Math.cos(angle / 2) });
+}
+
+function advanceEase(weave) {
+  const ease = weave.ease;
+  ease.frame++;
+  const t = Math.min(ease.frame / ease.frames, 1);
+  const done = t >= 1;
+  const k = done ? 1 : t * t * (3 - 2 * t);
+  for (const p of ease.plates) p.halfLen[p.j] = done ? p.to : p.from + (p.to - p.from) * k;
+  for (const e of ease.joints) {
+    e.joint.setAnchor1({ x: 0, y: e.halfLen[e.ja], z: 0 });
+    e.joint.setAnchor2({ x: 0, y: -e.halfLen[e.jb], z: 0 });
+    if (e.swerve !== 0) e.joint.setFrameX2(done ? e.base : swerveFrame(e.base, e.swerve * (1 - k)));
+  }
+  for (const p of ease.pins) {
+    p.joint.setAnchor1({ x: 0, y: p.A.f * 2 * p.A.halfLen[p.A.j], z: p.zA });
+    p.joint.setAnchor2({ x: 0, y: p.B.f * 2 * p.B.halfLen[p.B.j], z: p.zB });
+  }
+  if (done) weave.ease = null;
 }
 
 export function disposeWeave(weave) {
@@ -283,11 +389,11 @@ function readBack(weave) {
   let moved = 0;
   state.strips.forEach((st, i) => {
     const bodies = plates[i];
-    const half = st.h / 2;
-    const ends = bodies.map((b) => {
+    const halfLen = weave.halfLen[i];
+    const ends = bodies.map((b, j) => {
       const t = b.translation();
       const q = b.rotation();
-      const Y = rotate(q, [0, half, 0]);
+      const Y = rotate(q, [0, halfLen[j], 0]);
       return {
         lo: [t.x - Y[0], t.y - Y[1], t.z - Y[2]],
         hi: [t.x + Y[0], t.y + Y[1], t.z + Y[2]],

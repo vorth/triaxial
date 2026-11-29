@@ -62,7 +62,7 @@ Clicking any nesting vertex within a nesting site is equivalent.
 A-right`, so `k+2` existing vertices total) has three cases, keyed off how
 `n` compares to `k+2`:
 - `n > k+2` (**normal**): generate `n-k-2` fresh mid-vertices via the
-  chord-ratio construction (below), fan triangles around the remaining open
+  fitted-polygon seeding (below), fan triangles around the remaining open
   edges.
 - `n == k+2` (**joinEdge**): exact fit, no fresh vertices — close the
   polygon through the existing chain directly and bridge `A-left` to
@@ -86,19 +86,23 @@ gated on the polygon still being a "leaf" (`childCount === 0` — nothing has
 been placed on any vertex it created since).
 More needs to be specified about deletion, since the code is not working at the moment.
 
-**Chord-ratio construction** (seeding fresh vertex positions, in
-`seeding.js`'s `seedPlacementPositions`): given 3 consecutive polygon vertices `A, B,
-C`, the next vertex `D` satisfies `D = A + R(n)·(C − B)` — chord `A→D` runs
-parallel to chord `B→C`, scaled by `R(n) = sin(3π/n) / sin(π/n)` (closed
-form; verified against true regular-n-gon diagonal/edge ratios: R=1 for
-squares, golden ratio for pentagons, 2 for hexagons). Sliding the window
-`(A,B,C) → (B,C,D)` generates each successive vertex. Since the starting 3
-points are real existing mesh vertices (whatever angle the mesh already has
-there, not necessarily the new polygon's ideal interior angle), the result
-is "affine regular" — correct parallel-chord structure, but sheared by the
-real starting angle — not an exact regular polygon. Physics relaxation
-finishes the job. Triangles (`n=3`) are the degenerate case: `R=0`, no fresh
-vertices, the polygon is exactly `{u, v, w}`.
+**Seeding fresh vertex positions** (`seeding.js`'s `seedPlacementPositions`):
+the fresh polygon vertices come from the unit-edge regular n-gon that best
+fits the site's existing chain (least squares over rigid motions; the chain
+is matched to n-gon vertices `0..m-1`, the fresh ones are read off the
+rest). Edges between fresh vertices are then exactly one unit, and the two
+edges joining them to the chain are as close to a unit as the chain allows.
+Physics relaxation finishes the job. Triangles (`n=3`) have no fresh
+vertices.
+
+This replaced the chord-ratio construction (`D = A + R(n)·(C − B)` slid
+along the chain, `R(n) = sin(3π/n) / sin(π/n)`), which only looked at the
+chain's last three points and extrapolated from them. On a flat hexagonal
+mesh a new hexagon comes out the same either way, but once the mesh had
+left the plane chord-ratio seeded spans 0.6 to 3.4 units long with 100° of
+twist between neighbouring plates, and the mesh never recovered from that
+start. Chord-ratio is still the fallback for a collinear chain, where no
+fit exists.
 
 **Seed hexagon's boundary triangles should be equilateral**, not isosceles —
 the apex radius must be the hexagon's apothem (`hexR·cos(30°)`) plus a unit
@@ -176,14 +180,36 @@ produced a pentagon dome.
   so everything downstream is unchanged. Every edit disposes the world
   and builds a new one from the reconciled state. Strip width and
   thickness reach the physics only on that rebuild.
+- **Easing** (`advanceEase`, `easeFrames` = 30): a reconciled state breaks
+  the hard constraints wherever material is new, because a new span is one
+  unit of material laid along a seeded curve that is rarely a unit long
+  (up to 2 for a joinEdge) and that swerves. Closing those gaps in one step
+  kicked the neighbourhood into crumpled, twisted shapes that never
+  relaxed. So the world starts exactly as the state has it (each plate as
+  long as its segment, each strip joint resting at its seeded swerve) and
+  both are eased to their true values over the first `easeFrames` steps.
+  While easing, plates are not all `h` long: `weave.halfLen` has the
+  current lengths, and `readBack` uses it.
+- **Twist is ten times stiffer than curl** at the same slider setting
+  (`TWIST_OVER_CURL`). With the two equal the solver shares curvature
+  evenly between them and spans settle visibly twisted; a ribbon should
+  curl instead. Higher ratios twist less still but push the error into the
+  strip joints and the swerve lock.
 - Measured defaults (Node, 10 placements including one pentagon, about
   480 nodes, about 2 ms per frame): curl and twist stiffness 1, the top of
-  the slider (stiffness 10^4; the slider spans 10^2..10^4 because softer
-  strips crumple between crossings and anything stiffer changes little
-  but stretches the joints), damping 0.1 (0.5 and above settles
-  too slowly to see), 8 solver iterations, sleeping off (it could freeze a
-  mesh that is still relaxing). The pentagon mesh goes out of plane
-  (z −0.38..0.51) with spans held at 0.985–1.0.
+  the slider (curl stiffness 10^4, twist 10^5; the slider spans two decades
+  because softer strips crumple between crossings and anything stiffer
+  changes little but stretches the joints), damping 0.1 (0.5 and above
+  settles too slowly to see), 8 solver iterations, sleeping off (it could
+  freeze a mesh that is still relaxing).
+- Twist to expect (degrees between neighbouring plates, `nodeSpacing`
+  apart): one pentagon on the seed peaks at 15 while the dome pops up and
+  rests at 4, with the worst whole span twisted 11. Over 24 random
+  10-placement sessions (hexagons, pentagons, heptagons, a few squares)
+  the peak has median 22 and maximum 32. Before easing, the new seeding
+  and the stiffer twist, the same sessions peaked at 102 (median) and 22 of
+  the 24 came to rest crumpled (a span twisted more than 45°, or a 45° curl
+  kink between two plates); now 2 do.
 
 **Rendering is on demand** (`frame`/`wake` in `main.js`): physics steps
 until no node moves more than `10^settleLog10` (default 1e-4) for 30
@@ -192,6 +218,16 @@ camera motion (TrackballControls `change`, which also carries its
 momentum) or `wake()`. Plate velocities can't serve as the settle test:
 they keep a ~0.04 floor of solver jitter. Anything new that changes the
 view must call `wake()`; anything that can move the weave, `unsettle()`.
+Because a paused app draws nothing, `redraw()` also runs when the WebGL
+context is restored and when the page is shown, focused or pointed at
+again, and the renderer keeps its drawing buffer: without these a lost
+context left the canvas blank (no ribbons, no targets) until the next
+click (reproduced in Chrome with `WEBGL_lose_context`).
+
+Opening `index.html` as a `file://` page does not work in Safari or Chrome:
+the browser refuses to load `main.js` as a module ("Origin null is not
+allowed by Access-Control-Allow-Origin"), leaving the app shell with an
+empty canvas. Serve the folder instead (`python3 -m http.server`).
 
 **Do not assume orientability when reasoning about face normals here** —
 the user flagged early that the eventual mesh editor should support

@@ -21,7 +21,9 @@ scene.background = new THREE.Color(0x14161a);
 const camera = new THREE.PerspectiveCamera(50, 1, 0.01, 1000);
 camera.position.set(0, 0, 8);
 
-const renderer = new THREE.WebGLRenderer({ antialias: true });
+// preserveDrawingBuffer: frames are drawn only on demand, so the browser
+// must be able to repaint the canvas from the last one.
+const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
 renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
 container.appendChild(renderer.domElement);
 
@@ -64,6 +66,21 @@ controls.addEventListener("change", wake);
 for (const type of ["pointerdown", "wheel"]) renderer.domElement.addEventListener(type, wake);
 renderer.domElement.addEventListener("pointermove", (e) => e.buttons && wake());
 window.addEventListener("keydown", wake);
+
+// With nothing being drawn, the picture is only as safe as the browser's
+// copy of it: a lost WebGL context leaves the canvas blank (no ribbons, no
+// targets to click) until the next frame, and browsers may also drop a
+// canvas while its window is hidden. So draw a frame whenever the context
+// comes back or the page is shown, focused or pointed at again.
+function redraw() {
+  geometryDirty = true;
+  wake();
+}
+renderer.domElement.addEventListener("webglcontextrestored", redraw);
+renderer.domElement.addEventListener("pointerenter", redraw);
+document.addEventListener("visibilitychange", () => document.visibilityState === "visible" && redraw());
+window.addEventListener("focus", redraw);
+window.addEventListener("pageshow", redraw);
 
 // The canvas fills the viewport below <design-app>'s nav bar, not the window.
 function resize() {

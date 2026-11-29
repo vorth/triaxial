@@ -119,6 +119,37 @@ function flippedCrossings(w) {
   return flipped;
 }
 
+// Largest twist (degrees) between neighbouring plates of any strip: the
+// rotation of the width vector about the strip direction across a joint.
+function maxTwist(w) {
+  const { state } = w;
+  const x = state.position;
+  const wd = state.width;
+  let worst = 0;
+  for (const st of state.strips) {
+    const m = st.nodeCount;
+    const segs = st.closed ? m : m - 1;
+    const tangent = (j) => {
+      const a = 3 * (st.nodeOffset + j);
+      const b = 3 * (st.nodeOffset + ((j + 1) % m));
+      const t = [x[b] - x[a], x[b + 1] - x[a + 1], x[b + 2] - x[a + 2]];
+      const len = Math.hypot(t[0], t[1], t[2]) || 1;
+      return t.map((v) => v / len);
+    };
+    const width = (j) => [wd[3 * (st.nodeOffset + j)], wd[3 * (st.nodeOffset + j) + 1], wd[3 * (st.nodeOffset + j) + 2]];
+    for (let j = 0; j < (st.closed ? segs : segs - 1); j++) {
+      const x1 = width(j);
+      const t1 = tangent(j);
+      const x2 = width((j + 1) % segs);
+      const z1 = [x1[1] * t1[2] - x1[2] * t1[1], x1[2] * t1[0] - x1[0] * t1[2], x1[0] * t1[1] - x1[1] * t1[0]];
+      const sin = -(x2[0] * z1[0] + x2[1] * z1[1] + x2[2] * z1[2]);
+      const cos = x2[0] * x1[0] + x2[1] * x1[1] + x2[2] * x1[2];
+      worst = Math.max(worst, Math.abs(Math.atan2(sin, cos)));
+    }
+  }
+  return (worst * 180) / Math.PI;
+}
+
 // ---- tests ----------------------------------------------------------------
 
 describe("rapier weave", () => {
@@ -190,6 +221,61 @@ describe("rapier weave", () => {
     let moved = 0;
     for (let k = 0; k < before.length; k++) moved = Math.max(moved, Math.abs(w.state.position[k] - before[k]));
     assert.ok(moved < 0.01, `moved ${moved}`);
+    disposeWeave(w.weave);
+  });
+
+  test("a rebuilt world starts where its state is, then eases to unit plates", () => {
+    let { g, w } = seed();
+    // a pentagon in the flat hexagonal mesh: the seeded spans are not a
+    // unit long and swerve, so the state breaks the strip constraints
+    w = place(g, w, g.concaveVertices()[0], 5);
+    assert.ok(measure(w).stretch > 0.05, "the seeded state should be stretched");
+    const start = Float32Array.from(w.state.position);
+    run(w, 1);
+    let moved = 0;
+    for (let k = 0; k < start.length; k++) moved = Math.max(moved, Math.abs(w.state.position[k] - start[k]));
+    // without easing the first step closes every gap at once (0.07 here)
+    assert.ok(moved < 0.02, `first step moved ${moved}`);
+    run(w, rapierParams.easeFrames + 60);
+    assert.ok(measure(w).stretch < 0.005, `stretch ${measure(w).stretch}`);
+    disposeWeave(w.weave);
+  });
+
+  test("a pentagon domes the mesh without twisting its strips", () => {
+    let { g, w } = seed();
+    w = place(g, w, g.concaveVertices()[0], 5);
+    let peak = 0;
+    for (let f = 0; f < 400; f++) {
+      run(w, 1);
+      peak = Math.max(peak, maxTwist(w));
+    }
+    const m = measure(w);
+    assert.ok(m.zMax - m.zMin > 0.5, `z extent ${m.zMax - m.zMin}`);
+    // degrees per strip joint: 15 on the way and 4 at rest, against 34 and 6
+    // with twist as soft as curl and no easing
+    assert.ok(peak < 25, `peak twist ${peak}`);
+    assert.ok(maxTwist(w) < 8, `twist at rest ${maxTwist(w)}`);
+    assert.equal(flippedCrossings(w), 0);
+    disposeWeave(w.weave);
+  });
+
+  test("placements on a mesh that has left the plane don't wring the strips", () => {
+    let { g, w } = seed();
+    let peak = 0;
+    [6, 6, 6, 5, 6, 6, 5, 6, 5, 6, 6, 5].forEach((n, i) => {
+      const c = g.concaveVertices();
+      w = place(g, w, c[(i * 7) % c.length], n);
+      for (let f = 0; f < 60; f++) {
+        run(w, 1);
+        peak = Math.max(peak, maxTwist(w));
+      }
+    });
+    run(w, 300);
+    // 28 on the way and 18 at rest; this session used to reach 123 and
+    // come to rest at 47, with whole spans wrung through 150 degrees
+    assert.ok(peak < 45, `peak twist ${peak}`);
+    assert.ok(maxTwist(w) < 30, `twist at rest ${maxTwist(w)}`);
+    assert.ok(measure(w).stretch < 0.005, `stretch ${measure(w).stretch}`);
     disposeWeave(w.weave);
   });
 });
