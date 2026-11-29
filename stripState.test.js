@@ -269,18 +269,13 @@ describe("reconciliation", () => {
             const c = g.concaveVertices();
             if (!c.length) break;
             const v = c[Math.floor(rnd() * c.length)];
-            // known weaveGraph gap (see CLAUDE.md): with one apex left, both
-            // flanks of the site are the same vertex and placement builds
-            // degenerate faces
-            const site = g.nestingSiteAt(v);
-            if (site.apexLeft === site.apexRight) break;
             w = place(g, w, v, 3 + Math.floor(rnd() * 5)) || w;
           } else {
             w = remove(g, w, g.boundary[Math.floor(rnd() * g.boundary.length)]) || w;
           }
         } catch {
-          // known weaveGraph fuse bugs (see CLAUDE.md) can corrupt the
-          // graph mid-placement; this test is about the strip state
+          // deletion is not reliable yet (see CLAUDE.md) and can corrupt
+          // the graph; this test is about the strip state
           break;
         }
         if ([...w.model.crossings.values()].some((c) => c.kind === "irregular")) break;

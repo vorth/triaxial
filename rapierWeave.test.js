@@ -17,17 +17,20 @@ before(() => initRapier());
 
 // ---- shared helpers ---------------------------------------------------
 
-function seed() {
+// A flat unit-edge n-gon with equilateral boundary triangles, as main.js
+// lays out a new design.
+function seed(n = 6) {
   const g = new WeaveGraph();
-  const { hexVerts, apexVerts } = g.seedHexagon();
+  const { polyVerts, apexVerts } = g.seedPolygon(n);
   const seeded = new Map();
-  for (let i = 0; i < 6; i++) {
-    const a = (Math.PI / 3) * i - Math.PI / 2;
-    seeded.set(hexVerts[i], { x: Math.cos(a), y: Math.sin(a), z: 0 });
+  const polyR = 1 / (2 * Math.sin(Math.PI / n));
+  for (let i = 0; i < n; i++) {
+    const a = ((2 * Math.PI) / n) * i - Math.PI / 2;
+    seeded.set(polyVerts[i], { x: polyR * Math.cos(a), y: polyR * Math.sin(a), z: 0 });
   }
-  const apexR = Math.cos(Math.PI / 6) + Math.sqrt(3) / 2;
-  for (let i = 0; i < 6; i++) {
-    const a = (Math.PI / 3) * i - Math.PI / 2 + Math.PI / 6;
+  const apexR = polyR * Math.cos(Math.PI / n) + Math.sqrt(3) / 2;
+  for (let i = 0; i < n; i++) {
+    const a = ((2 * Math.PI) / n) * i - Math.PI / 2 + Math.PI / n;
     seeded.set(apexVerts[i], { x: apexR * Math.cos(a), y: apexR * Math.sin(a), z: 0 });
   }
   const model = buildStripModel(g);
@@ -39,12 +42,14 @@ function seed() {
 function place(g, w, v, n) {
   const record = g.placePolygon(v, n);
   if (!record) return w;
-  const chain = record.kind === "fuse" ? [record.u, ...record.siteVerts] : [record.u, ...record.siteVerts, record.w];
-  const known = chain.map((id) => crossingPosition(w.model, w.state, id));
-  const { mid, apex } = seedPlacementPositions(known, record.midVerts.length, record.apexVerts.length);
   const seeded = new Map();
-  record.midVerts.forEach((id, i) => seeded.set(id, mid[i]));
-  record.apexVerts.forEach((id, i) => seeded.set(id, apex[i]));
+  if (record.kind !== "close") {
+    const chain = record.kind === "fuse" ? [record.u, ...record.siteVerts] : [record.u, ...record.siteVerts, record.w];
+    const known = chain.map((id) => crossingPosition(w.model, w.state, id));
+    const { mid, apex } = seedPlacementPositions(known, record.midVerts.length, record.apexVerts.length);
+    record.midVerts.forEach((id, i) => seeded.set(id, mid[i]));
+    record.apexVerts.forEach((id, i) => seeded.set(id, apex[i]));
+  }
   const model = buildStripModel(g, w.model);
   const state = reconcileStripState(w.model, w.state, model, seeded, params);
   disposeWeave(w.weave);
@@ -276,6 +281,53 @@ describe("rapier weave", () => {
     assert.ok(peak < 45, `peak twist ${peak}`);
     assert.ok(maxTwist(w) < 30, `twist at rest ${maxTwist(w)}`);
     assert.ok(measure(w).stretch < 0.005, `stretch ${measure(w).stretch}`);
+    disposeWeave(w.weave);
+  });
+
+  test("every starting polygon settles finite, inextensible and woven", () => {
+    for (const n of [3, 4, 5, 7]) {
+      const { w } = seed(n);
+      run(w, 400);
+      const m = measure(w);
+      assert.ok(m.finite, `${n}-gon`);
+      assert.ok(m.stretch < 0.005, `${n}-gon stretch ${m.stretch}`);
+      // only a hexagon's strips run straight in the plane (the angle at a
+      // crossing is 240 - 360/n degrees), so any other seed has to dome
+      assert.ok(m.zMax - m.zMin > 0.5, `${n}-gon z extent ${m.zMax - m.zMin}`);
+      assert.equal(flippedCrossings(w), 0, `${n}-gon`);
+      disposeWeave(w.weave);
+    }
+  });
+
+  test("a prism built from a triangle is one closed strip that stays woven", () => {
+    let { g, w } = seed(3);
+    run(w, 200);
+    // squares on sites of 1, 2 and 3 vertices (normal, joinEdge, fuse), then
+    // the closing triangle
+    for (const [n, k] of [
+      [4, 1],
+      [4, 2],
+      [4, 3],
+      [3, 0],
+    ]) {
+      const v = g.placementTargets().find((t) => !k || g.nestingSiteAt(t).siteVerts.length === k);
+      const before = w;
+      w = place(g, w, v, n);
+      assert.notEqual(w, before, `placing the ${n}-gon`);
+      run(w, 300);
+    }
+    assert.equal(g.boundary.length, 0);
+    assert.deepEqual(
+      w.model.strips.map((s) => [s.closed, s.edgeKeys.length]),
+      [[true, 18]],
+    );
+    assert.ok(Math.abs(w.state.strips[0].length - 18) < 1e-9, `strip length ${w.state.strips[0].length}`);
+    run(w, 600);
+    const m = measure(w);
+    assert.ok(m.finite);
+    assert.ok(m.stretch < 0.005, `stretch ${m.stretch}`);
+    assert.ok(m.spanMax < 1.01, `longest span ${m.spanMax}`);
+    assert.equal(flippedCrossings(w), 0);
     disposeWeave(w.weave);
   });
 });

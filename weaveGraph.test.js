@@ -345,3 +345,194 @@ describe("serialization", () => {
     }
   });
 });
+
+// ---- starting polygon ---------------------------------------------------
+
+describe("starting polygon", () => {
+  test("any n-gon seeds one cell with a triangle on every edge", () => {
+    for (const n of [3, 4, 5, 6, 7, 8]) {
+      const g = new WeaveGraph();
+      const { polyVerts, apexVerts } = g.seedPolygon(n);
+      assert.equal(polyVerts.length, n);
+      assert.equal(apexVerts.length, n);
+      assert.deepEqual([...g.polygons.values()].map((p) => p.verts.length), [n]);
+      assert.equal(g.triangles.size, n);
+      assert.equal(g.boundary.length, 2 * n);
+      assert.equal(g.apexCount(), n);
+      g.boundary.forEach((v, i) => assert.equal(g.vertexKind(v), i % 2 === 0 ? "apex" : "nesting"));
+      assert.deepEqual(g.placementTargets(), polyVerts);
+      for (const v of polyVerts) assert.equal(g.nestingSiteAt(v).siteVerts.length, 1);
+    }
+  });
+
+  test("fewer than three sides is refused", () => {
+    const g = new WeaveGraph();
+    assert.throws(() => g.seedPolygon(2));
+  });
+});
+
+// ---- closing a mesh -----------------------------------------------------
+
+// Seed an n-gon, then place polygons one by one: each step is [sides, k],
+// placed on the first nesting site with k vertices (k = 0: any target).
+function build(seedN, steps) {
+  const g = new WeaveGraph();
+  g.seedPolygon(seedN);
+  const records = steps.map(([n, k]) => {
+    const v = g.placementTargets().find((t) => !k || g.nestingSiteAt(t).siteVerts.length === k);
+    return g.placePolygon(v, n);
+  });
+  return { g, records };
+}
+
+// Every edge borders one weave triangle and one polygon; every vertex has
+// two of each.
+function assertClosedAndWellFormed(g) {
+  assert.equal(g.boundary.length, 0);
+  for (const v of g.vertices.keys()) assert.equal(g.faceCount(v), 4, `vertex ${v}`);
+  const sides = new Map();
+  const add = (verts, kind) => {
+    verts.forEach((a, i) => {
+      const b = verts[(i + 1) % verts.length];
+      const key = a < b ? a + "_" + b : b + "_" + a;
+      sides.set(key, (sides.get(key) || "") + kind);
+    });
+  };
+  for (const p of g.polygons.values()) add(p.verts, "p");
+  for (const t of g.triangles.values()) add(t.verts, "t");
+  for (const [key, kinds] of sides) assert.ok(kinds === "pt" || kinds === "tp", `edge ${key}: ${kinds}`);
+}
+
+const PRISM = [
+  [4, 1],
+  [4, 2],
+  [4, 3],
+  [3, 0],
+];
+
+describe("closing a mesh", () => {
+  test("a triangle, three squares and a triangle close into a prism", () => {
+    const { g, records } = build(3, PRISM);
+    assert.deepEqual(
+      records.map((r) => r.kind),
+      ["normal", "joinEdge", "fuse", "close"],
+    );
+    assertClosedAndWellFormed(g);
+    assert.equal(g.vertices.size, 9);
+    assert.equal(g.triangles.size, 6);
+    assert.deepEqual([...g.polygons.values()].map((p) => p.verts.length).sort(), [3, 3, 4, 4, 4]);
+    assert.deepEqual(g.placementTargets(), []);
+  });
+
+  test("the same prism closes with a square when the second triangle goes in first", () => {
+    const { g, records } = build(3, [
+      [4, 1],
+      [4, 2],
+      [3, 2],
+      [4, 0],
+    ]);
+    assert.equal(records[3].kind, "close");
+    assertClosedAndWellFormed(g);
+    assert.deepEqual([...g.polygons.values()].map((p) => p.verts.length).sort(), [3, 3, 4, 4, 4]);
+  });
+
+  test("tetrahedron, cube and dodecahedron close", () => {
+    for (const [seedN, count, verts] of [
+      [3, 4, 6],
+      [4, 6, 12],
+      [5, 12, 30],
+    ]) {
+      const g = new WeaveGraph();
+      g.seedPolygon(seedN);
+      for (let i = 1; i < count; i++) {
+        const placed = g.placementTargets().some((v) => g.placePolygon(v, seedN));
+        assert.ok(placed, `${seedN}-gon number ${i + 1}`);
+      }
+      assertClosedAndWellFormed(g);
+      assert.equal(g.polygons.size, count);
+      assert.equal(g.vertices.size, verts);
+    }
+  });
+
+  test("the last face only takes its own size, at any boundary vertex", () => {
+    const { g } = build(3, PRISM.slice(0, 3));
+    assert.equal(g.apexCount(), 0);
+    assert.equal(g.closingSize(), 3);
+    assert.deepEqual(g.concaveVertices(), []);
+    assert.deepEqual(g.placementTargets(), g.boundary);
+    for (const v of g.boundary) {
+      for (const n of [4, 5, 6]) assert.equal(g.placePolygon(v, n), null);
+    }
+    const before = JSON.stringify(g.toJSON());
+    const record = g.placePolygon(g.boundary[1], 3);
+    assert.equal(record.kind, "close");
+    assert.deepEqual(g.polygons.get(record.polygonId).verts, JSON.parse(before).boundary);
+  });
+
+  test("deleting the closing cell reopens the mesh exactly", () => {
+    const { g } = build(3, PRISM.slice(0, 3));
+    const open = JSON.stringify(g.toJSON());
+    const record = g.placePolygon(g.boundary[0], 3);
+    const closing = g.polygons.get(record.polygonId);
+    assert.deepEqual(g.deletionTargets(), closing.verts);
+    // a vertex of the closed mesh that the closing cell doesn't touch
+    const elsewhere = [...g.vertices.keys()].find((v) => !closing.verts.includes(v));
+    assert.equal(g.deleteAt(elsewhere), false);
+    assert.equal(g.deleteAt(closing.verts[0]), true);
+    assert.equal(JSON.stringify(g.toJSON()), open);
+  });
+
+  test("a closed mesh survives a JSON round trip", () => {
+    const { g } = build(3, PRISM);
+    const data = JSON.parse(JSON.stringify(g.toJSON()));
+    const h = new WeaveGraph();
+    h.loadJSON(data);
+    assertClosedAndWellFormed(h);
+    assert.deepEqual(h.toJSON(), g.toJSON());
+    assert.equal(h.deleteAt(h.deletionTargets()[0]), true);
+    assert.equal(h.closingSize(), 3);
+  });
+
+  test("with one apex left nothing can be placed and nothing breaks", () => {
+    // triangle seed, a triangle (3 apexes -> 2), then a square (2 -> 1)
+    const { g, records } = build(3, [
+      [3, 1],
+      [4, 2],
+    ]);
+    assert.deepEqual(
+      records.map((r) => r.kind),
+      ["joinEdge", "joinEdge"],
+    );
+    assert.equal(g.apexCount(), 1);
+    assert.equal(g.closingSize(), 0);
+    assert.deepEqual(g.placementTargets(), []);
+    const before = JSON.stringify(g.toJSON());
+    for (const v of g.boundary) {
+      assert.equal(g.nestingSiteAt(v), null);
+      for (let n = 3; n <= 8; n++) assert.equal(g.placePolygon(v, n), null);
+    }
+    assert.equal(JSON.stringify(g.toJSON()), before);
+  });
+
+  test("a fuse that would leave a two-vertex hole is refused", () => {
+    // triangle seed, a triangle, then a pentagon: two apexes with a single
+    // vertex between them on one side and five on the other
+    const g = new WeaveGraph();
+    g.seedPolygon(3);
+    g.placePolygon(g.placementTargets()[0], 3);
+    g.placePolygon(g.placementTargets()[0], 5);
+    assert.equal(g.apexCount(), 2);
+    const sites = g.placementTargets().map((v) => g.nestingSiteAt(v));
+    const single = sites.find((s) => s.siteVerts.length === 1);
+    const far = sites.find((s) => s.siteVerts.length !== 1);
+    assert.ok(single && far);
+    const k = far.siteVerts.length;
+    assert.equal(g.boundary.length, k + 3);
+    const before = JSON.stringify(g.toJSON());
+    // fusing across the far site would trap `single` between two triangles
+    assert.equal(g.placePolygon(far.siteVerts[0], k + 1), null);
+    assert.equal(JSON.stringify(g.toJSON()), before);
+    // the other placements still work
+    assert.equal(g.placePolygon(far.siteVerts[0], k + 2).kind, "joinEdge");
+  });
+});

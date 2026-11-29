@@ -176,6 +176,59 @@ describe("strip tracing", () => {
   });
 });
 
+// Seed an n-gon and place polygons, each step [sides, k] on the first
+// nesting site with k vertices (k = 0: any target), without positions.
+function buildGraph(seedN, steps) {
+  const g = new WeaveGraph();
+  g.seedPolygon(seedN);
+  for (const [n, k] of steps) {
+    const v = g.placementTargets().find((t) => !k || g.nestingSiteAt(t).siteVerts.length === k);
+    assert.ok(g.placePolygon(v, n), `placing a ${n}-gon`);
+  }
+  return g;
+}
+
+describe("strips of closed meshes", () => {
+  const spans = (g) =>
+    buildStripModel(g)
+      .strips.map((s) => (s.closed ? s.edgeKeys.length : -1))
+      .sort((a, b) => a - b);
+
+  test("the triangular prism is one closed strip through every crossing twice", () => {
+    const steps = [
+      [4, 1],
+      [4, 2],
+      [4, 3],
+    ];
+    // the strips are complete once the last apex is gone; the closing face
+    // adds no edges
+    assert.deepEqual(spans(buildGraph(3, steps)), [18]);
+    const g = buildGraph(3, [...steps, [3, 0]]);
+    assert.equal(g.boundary.length, 0);
+    const model = buildStripModel(g);
+    checkTopology(g, model);
+    assert.deepEqual(spans(g), [18]);
+    const [strip] = model.strips;
+    const visits = new Map();
+    for (const v of strip.verts) visits.set(v, (visits.get(v) || 0) + 1);
+    assert.equal(visits.size, 9);
+    for (const n of visits.values()) assert.equal(n, 2);
+    for (const c of model.crossings.values()) assert.equal(c.kind, "interior");
+  });
+
+  test("tetrahedron, cube and dodecahedron have 3, 4 and 6 strips", () => {
+    const closeAll = (seedN, count) => {
+      const g = new WeaveGraph();
+      g.seedPolygon(seedN);
+      for (let i = 1; i < count; i++) assert.ok(g.placementTargets().some((v) => g.placePolygon(v, seedN)));
+      return g;
+    };
+    assert.deepEqual(spans(closeAll(3, 4)), [4, 4, 4]);
+    assert.deepEqual(spans(closeAll(4, 6)), [6, 6, 6, 6]);
+    assert.deepEqual(spans(closeAll(5, 12)), [10, 10, 10, 10, 10, 10]);
+  });
+});
+
 describe("over/under", () => {
   test("alternates along every strip on the flat seed", () => {
     const { g, p } = seedFlat();

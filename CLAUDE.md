@@ -78,12 +78,35 @@ A-right`, so `k+2` existing vertices total) has three cases, keyed off how
 
 Two of the cases above reduce the overall count of apex triangles on that boundary.
 This corresponds to an edge boundary shrinking, and the mesh closing in on itself.
-When a boundary has only one or zero apex triangles and `k` nesting vertices,
-the only possible face polygon placement is a single face with `k` edges.
+A boundary with fewer than two apexes has no nesting site (a site needs two
+different apexes to flank it):
+- **No apex** (**close**): the boundary is a ring of `k` nesting vertices
+  around one missing face, and the only placement is that `k`-gon, at any
+  boundary vertex (`closingSize()`, `_placeClosing`). It adds a face and
+  nothing else: no vertex, edge or triangle, so the strips are already
+  complete before it goes in. Afterwards the boundary is empty and the mesh
+  is closed. The UI places the `k`-gon whatever polygon is selected.
+- **One apex**: nothing can be placed (`placePolygon` returns null, there
+  are no targets). The apex is a strip end with nothing left to meet; a
+  face there would have to touch the apex twice. An earlier version of this
+  spec allowed a `k`-gon here too, but no such face exists. The mesh is
+  still a sound open weave, and it can never be closed: a design that is
+  meant to close must not pass through this state (joinEdge with two
+  apexes left, or fuse with three).
+- A **fuse of the last two apexes** is refused when it would leave a ring of
+  fewer than 3 vertices (a single vertex `s` on the far side): the two apex
+  triangles both contain `s`, so merging them would make them share an edge.
+
+A design starts from one polygon of any size (`seedPolygon(n)`; the menu has
+a Start over entry for 3 to 7 sides, and New gives a hexagon). With that and
+the closing placement the app can build closed polyhedral weaves: triangle,
+three squares, triangle is the triangular prism, the smallest design that is
+a single strip (18 spans through 9 crossings, each crossed twice).
 
 Deletion is the exact structural inverse of whichever case placed a polygon,
 gated on the polygon still being a "leaf" (`childCount === 0` — nothing has
-been placed on any vertex it created since).
+been placed on any vertex it created since). On a closed mesh the only
+deletable cell is the closing one.
 More needs to be specified about deletion, since the code is not working at the moment.
 
 **Seeding fresh vertex positions** (`seeding.js`'s `seedPlacementPositions`):
@@ -104,28 +127,18 @@ twist between neighbouring plates, and the mesh never recovered from that
 start. Chord-ratio is still the fallback for a collinear chain, where no
 fit exists.
 
-**Seed hexagon's boundary triangles should be equilateral**, not isosceles —
-the apex radius must be the hexagon's apothem (`hexR·cos(30°)`) plus a unit
-equilateral triangle's height (`√3/2`), total `√3`. A hardcoded guess
+**The seed polygon's boundary triangles should be equilateral**, not
+isosceles — the apex radius must be the polygon's apothem (`R·cos(π/n)`)
+plus a unit equilateral triangle's height (`√3/2`), total `√3` for a
+hexagon. A hardcoded guess
 (`hexR + 0.85`) was wrong by ~6.5% and silently stretched two of each
 triangle's three edges; this is the kind of "looks plausible, isn't derived"
 constant to be suspicious of elsewhere in the seed/layout code.
 
-### Known bug: fuse with two apexes left can create a triangle-triangle edge
-
-If the boundary has exactly two apexes and the nesting site on the far side
-of them is a single vertex `s`, a fuse placement merges the two apex
-triangles, which both already contain `s` — they end up sharing an edge, and
-the boundary collapses to 2 vertices. Not yet fixed; `strips.test.js` has an
-`assertWellFormed` guard for this.
-
-### Known bug: placement on a single-apex boundary builds degenerate faces
-
-With exactly one apex left on a boundary, `nestingSiteAt` returns that apex
-as both `apexLeft` and `apexRight`, and `placePolygon` then creates a
-self-loop edge `(u,u)` and degenerate faces. The spec above says the only
-valid placement there is a single `k`-gon closing the boundary; that case is
-not implemented. `stripState.test.js`'s fuzz test stops at such sites.
+Only a hexagon seed is flat: at a crossing of a flat n-gon with equilateral
+triangles a strip makes an angle of `240° − 360°/n`, which is straight
+(180°) only for `n = 6`, so every other seed domes as soon as the physics
+runs.
 
 ## Woven strips (strips.js)
 

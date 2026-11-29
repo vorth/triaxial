@@ -106,19 +106,20 @@ resize();
 
 const graph = new WeaveGraph();
 
-// Face-on regular hexagon in the XY plane with equilateral boundary
-// triangles: the apex radius is the unit hexagon's apothem plus a unit
+// Face-on regular unit-edge polygon in the XY plane with equilateral
+// boundary triangles: the apex radius is the polygon's apothem plus a unit
 // triangle's height.
-function seedLayout(hexVerts, apexVerts) {
+function seedLayout(polyVerts, apexVerts) {
+  const n = polyVerts.length;
   const positions = new Map();
-  const hexR = 1 / (2 * Math.sin(Math.PI / 6)); // = 1 for hexagon (edge length 1)
-  for (let i = 0; i < 6; i++) {
-    const a = (Math.PI / 3) * i - Math.PI / 2;
-    positions.set(hexVerts[i], { x: hexR * Math.cos(a), y: hexR * Math.sin(a), z: 0 });
+  const polyR = 1 / (2 * Math.sin(Math.PI / n)); // circumradius for edge length 1
+  for (let i = 0; i < n; i++) {
+    const a = ((2 * Math.PI) / n) * i - Math.PI / 2;
+    positions.set(polyVerts[i], { x: polyR * Math.cos(a), y: polyR * Math.sin(a), z: 0 });
   }
-  const apexR = hexR * Math.cos(Math.PI / 6) + Math.sqrt(3) / 2;
-  for (let i = 0; i < 6; i++) {
-    const a = (Math.PI / 3) * i - Math.PI / 2 + Math.PI / 6;
+  const apexR = polyR * Math.cos(Math.PI / n) + Math.sqrt(3) / 2;
+  for (let i = 0; i < n; i++) {
+    const a = ((2 * Math.PI) / n) * i - Math.PI / 2 + Math.PI / n;
     positions.set(apexVerts[i], { x: apexR * Math.cos(a), y: apexR * Math.sin(a), z: 0 });
   }
   return positions;
@@ -201,10 +202,11 @@ function writeRibbons() {
   geo.attributes.normal.needsUpdate = true;
 }
 
-function seed() {
-  const { hexVerts, apexVerts } = graph.seedHexagon();
+// Start a new mesh from a single n-gon.
+function seed(n = 6) {
+  const { polyVerts, apexVerts } = graph.seedPolygon(n);
   stripModel = null;
-  rebuildStrips(seedLayout(hexVerts, apexVerts), true);
+  rebuildStrips(seedLayout(polyVerts, apexVerts), true);
 }
 seed();
 
@@ -283,9 +285,7 @@ function rebuildTargets() {
   targetMeshes.clear();
 
   const isDeleteMode = currentMode.type === "delete";
-  const candidateVerts = isDeleteMode
-    ? graph.boundary.filter((v) => graph.vertexType(v) !== "unknown" && graph.polygonAt(v) && graph.polygonAt(v).record)
-    : graph.concaveVertices();
+  const candidateVerts = isDeleteMode ? graph.deletionTargets() : graph.placementTargets();
 
   for (const v of candidateVerts) {
     const mat = isDeleteMode ? deleteTargetMaterial : targetMaterial;
@@ -294,10 +294,10 @@ function rebuildTargets() {
     targetsGroup.add(mesh);
     targetMeshes.set(v, mesh);
   }
+  updateHint();
   geometryDirty = true;
   wake();
 }
-rebuildTargets();
 
 // Graph vertices are located through the strips' crossing table.
 function updateRenderGeometry() {
@@ -318,7 +318,22 @@ const deleteBtn = document.getElementById("delete-mode");
 const hint = document.getElementById("hint");
 
 function polygonName(n) {
-  return n === 3 ? "triangle" : n === 4 ? "square" : n === 5 ? "pentagon" : n === 6 ? "hexagon" : n + "-gon";
+  return n === 3 ? "triangle" : n === 4 ? "square" : n === 5 ? "pentagon" : n === 6 ? "hexagon" : n === 7 ? "heptagon" : n + "-gon";
+}
+
+// What a click will do, given the mode and the state of the boundary.
+function updateHint() {
+  if (currentMode.type === "delete") {
+    hint.textContent = "Click a highlighted vertex to delete its cell (only removable if nothing was built on it).";
+  } else if (graph.boundary.length === 0) {
+    hint.textContent = "The mesh is closed. Undo, or delete the last cell, to keep editing.";
+  } else if (graph.closingSize()) {
+    hint.textContent = `One face is left. Click any highlighted vertex to close the mesh with a ${polygonName(graph.closingSize())}.`;
+  } else if (graph.apexCount() === 1) {
+    hint.textContent = "Nothing more can be placed: one strip end is left on the boundary, and it has nothing to meet. Undo to try another way.";
+  } else {
+    hint.textContent = `Click a highlighted vertex to place a ${polygonName(currentMode.n)}.`;
+  }
 }
 
 function setModePlace(n) {
@@ -327,7 +342,6 @@ function setModePlace(n) {
   for (const btn of polygonGroup.querySelectorAll(".mode-btn")) {
     btn.classList.toggle("active", parseInt(btn.dataset.n, 10) === n);
   }
-  hint.textContent = `Click a highlighted vertex to place a ${polygonName(n)}.`;
   rebuildTargets();
 }
 
@@ -335,7 +349,6 @@ function setModeDelete() {
   currentMode = { type: "delete" };
   deleteBtn.classList.add("active");
   for (const btn of polygonGroup.querySelectorAll(".mode-btn")) btn.classList.remove("active");
-  hint.textContent = "Click a boundary vertex to delete its cell (only removable if nothing was built on it).";
   rebuildTargets();
 }
 
@@ -343,6 +356,7 @@ for (const btn of polygonGroup.querySelectorAll(".mode-btn[data-n]")) {
   btn.addEventListener("click", () => setModePlace(parseInt(btn.dataset.n, 10)));
 }
 deleteBtn.addEventListener("click", setModeDelete);
+rebuildTargets();
 
 // Flipping over/under can't be a continuous motion (every crossing would
 // have to pass through itself), so rebuild the strips from the current
@@ -389,7 +403,9 @@ function onPointerUp(e) {
 
 function handleTargetClick(vertexId) {
   if (currentMode.type === "place") {
-    applyEdit(`Place ${polygonName(currentMode.n)}`, () => placeAt(vertexId, currentMode.n));
+    // the last face of a mesh has only one possible size, whatever is selected
+    const n = graph.closingSize() || currentMode.n;
+    applyEdit(`Place ${polygonName(n)}`, () => placeAt(vertexId, n));
   } else if (currentMode.type === "delete") {
     applyEdit("Delete cell", () => deleteAt(vertexId));
   }
@@ -398,6 +414,12 @@ function handleTargetClick(vertexId) {
 function placeAt(vertexId, n) {
   const record = graph.placePolygon(vertexId, n);
   if (!record) return false;
+  if (record.kind === "close") {
+    // the closing face adds no vertices or edges: nothing to seed
+    rebuildStrips(new Map());
+    rebuildTargets();
+    return true;
+  }
   const existingChain =
     record.kind === "fuse" ? [record.u, ...record.siteVerts] : [record.u, ...record.siteVerts, record.w];
   // The strip model hasn't been rebuilt yet, so it still has every chain
@@ -488,10 +510,12 @@ tuningReset.addEventListener("click", () => {
 // <design-app>: menu, files and autosave. Undo/redo goes through applyEdit.
 // ---------------------------------------------------------------------------
 
+const START_POLYGONS = [3, 4, 5, 6, 7];
+
 app.setMenu([
   { id: "flip", label: "Flip over/under" },
   { id: "reset-view", label: "Reset view" },
-  { id: "start-over", label: "Start over" },
+  ...START_POLYGONS.map((n, i) => ({ id: `start-${n}`, label: `Start over with a ${polygonName(n)}`, separatorBefore: i === 0 })),
 ]);
 
 app.addEventListener("menu-select", (event) => {
@@ -500,9 +524,10 @@ app.addEventListener("menu-select", (event) => {
     applyEdit("Flip over/under", flipWeave);
   } else if (id === "reset-view") {
     controls.reset();
-  } else if (id === "start-over") {
-    applyEdit("Start over", () => {
-      seed();
+  } else if (id.startsWith("start-")) {
+    const n = Number(id.slice("start-".length));
+    applyEdit(`Start over with a ${polygonName(n)}`, () => {
+      seed(n);
       rebuildTargets();
       return true;
     });

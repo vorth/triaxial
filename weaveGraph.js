@@ -219,11 +219,50 @@ export class WeaveGraph {
     return "interior";
   }
 
+  apexCount() {
+    let count = 0;
+    for (const v of this.boundary) if (this.vertexKind(v) === "apex") count++;
+    return count;
+  }
+
+  // Nesting vertices that belong to a nesting site, i.e. one flanked by two
+  // different apexes. With fewer than two apexes on the boundary there is
+  // no such site: see closingSize() for no apex, and placePolygon for one.
   concaveVertices() {
-    // With no apex anywhere on the boundary there are no flanking apexes,
-    // so no nesting site can be formed and nothing is placeable.
-    if (!this.boundary.some((v) => this.vertexKind(v) === "apex")) return [];
+    if (this.apexCount() < 2) return [];
     return this.boundary.filter((v) => this.vertexKind(v) === "nesting");
+  }
+
+  // With no apex left, the boundary is a ring of k nesting vertices around
+  // one missing face, and the only placement is that k-gon. Returns k, or 0
+  // when the boundary can't be closed this way (it still has an apex, or the
+  // mesh is already closed).
+  closingSize() {
+    const k = this.boundary.length;
+    return k >= 3 && this.apexCount() === 0 ? k : 0;
+  }
+
+  // Every vertex where placePolygon can currently do something.
+  placementTargets() {
+    return this.closingSize() ? this.boundary.slice() : this.concaveVertices();
+  }
+
+  // Vertices whose cell deleteAt can try to remove: boundary vertices of
+  // placed cells, or, on a closed mesh, the vertices of the closing cell.
+  deletionTargets() {
+    if (this.boundary.length === 0) {
+      const closing = this._closingPolygon();
+      return closing ? closing.verts.slice() : [];
+    }
+    return this.boundary.filter((v) => {
+      const poly = this.polygonAt(v);
+      return poly && poly.record;
+    });
+  }
+
+  _closingPolygon() {
+    for (const p of this.polygons.values()) if (p.record && p.record.kind === "close") return p;
+    return null;
   }
 
   polygonAt(vertId) {
@@ -238,10 +277,12 @@ export class WeaveGraph {
   // Find the maximal run of consecutive nesting-vertices in the boundary
   // loop containing `v` (a "nesting site"), plus its two flanking apexes.
   // Returns { apexLeft, siteVerts: [s1..sk], apexRight } or null if `v`
-  // isn't currently a nesting vertex, or if the boundary has no apex at all
-  // (every boundary vertex is a nesting vertex, so there are no flanks).
+  // isn't currently a nesting vertex, or if the boundary has fewer than two
+  // apexes (none: there are no flanks; one: both flanks would be that same
+  // apex, which is not a site a polygon can be nested in).
   nestingSiteAt(v) {
     if (this.vertexKind(v) !== "nesting") return null;
+    if (this.apexCount() < 2) return null;
     const len = this.boundary.length;
     const idx = this.boundary.indexOf(v);
 
@@ -450,34 +491,40 @@ export class WeaveGraph {
 
   // ---- seed -------------------------------------------------------------
 
-  // Single hexagonal cell surrounded by six triangles; all six hex vertices
-  // are boundary (nesting) targets.
-  seedHexagon() {
+  // A single n-gon cell (n >= 3) with a triangle on each of its edges; all
+  // n polygon vertices are boundary (nesting) targets.
+  seedPolygon(n = 6) {
+    if (!Number.isInteger(n) || n < 3) throw new Error(`cannot seed a ${n}-gon`);
     this.reset();
-    const hexVerts = [];
-    for (let i = 0; i < 6; i++) hexVerts.push(this._addVertex());
-    this._addPolygonFace(hexVerts, null);
+    const polyVerts = [];
+    for (let i = 0; i < n; i++) polyVerts.push(this._addVertex());
+    this._addPolygonFace(polyVerts, null);
 
     const apexVerts = [];
-    for (let i = 0; i < 6; i++) apexVerts.push(this._addVertex());
+    for (let i = 0; i < n; i++) apexVerts.push(this._addVertex());
 
-    for (let i = 0; i < 6; i++) {
-      const v0 = hexVerts[i];
-      const v1 = hexVerts[(i + 1) % 6];
+    for (let i = 0; i < n; i++) {
+      const v0 = polyVerts[i];
+      const v1 = polyVerts[(i + 1) % n];
       const a = apexVerts[i];
       this._addTriangleFace([v0, v1, a]);
     }
 
-    // Boundary loop alternates apex, hexVert, apex, hexVert...
-    // apex_i is flanked by hexVert_i and hexVert_{i+1}
+    // Boundary loop alternates apex, polyVert, apex, polyVert...
+    // apex_i is flanked by polyVert_i and polyVert_{i+1}
     const loop = [];
-    for (let i = 0; i < 6; i++) {
-      loop.push(apexVerts[(i + 5) % 6]); // apex_{i-1}
-      loop.push(hexVerts[i]);
+    for (let i = 0; i < n; i++) {
+      loop.push(apexVerts[(i + n - 1) % n]); // apex_{i-1}
+      loop.push(polyVerts[i]);
     }
     this.boundary = loop;
 
-    return { hexVerts, apexVerts };
+    return { polyVerts, apexVerts };
+  }
+
+  seedHexagon() {
+    const { polyVerts, apexVerts } = this.seedPolygon(6);
+    return { hexVerts: polyVerts, apexVerts };
   }
 
   // ---- placement ----------------------------------------------------------
@@ -496,17 +543,35 @@ export class WeaveGraph {
   //               both ends of the existing chain.
   //   n < k+1   : impossible to build (too many existing vertices for the
   //               requested polygon) - returns null.
+  // Boundaries with fewer than two apexes have no nesting site:
+  //   no apex   : the boundary rings one missing face; the only placement
+  //               is that face, a polygon with as many sides as the
+  //               boundary has vertices (any boundary vertex as `v`). The
+  //               mesh is closed afterwards.
+  //   one apex  : nothing can be placed. That apex's strip ends can only
+  //               meet each other, so the mesh can never be closed from
+  //               here (it would need a face that touches the apex twice);
+  //               it is still a sound open weave.
   // Returns the PlacementRecord, or null if invalid.
   placePolygon(v, n) {
     if (n < 3) return null;
+    const closing = this.closingSize();
+    if (closing) return n === closing && this.boundary.includes(v) ? this._placeClosing() : null;
     const site = this.nestingSiteAt(v);
     if (!site) return null;
-    const { apexLeft, siteVerts, apexRight } = site;
+    const { siteVerts } = site;
     const k = siteVerts.length;
 
     if (n < k + 1) return null; // too many existing vertices - fail
 
-    if (n === k + 1) return this._placeFusing(site, n);
+    if (n === k + 1) {
+      // Fusing the last two apexes leaves a ring of len-k-1 vertices to
+      // close. Fewer than 3 is not a face: with a single vertex on the far
+      // side the two apex triangles both contain it, and fusing them would
+      // make them share an edge.
+      if (this.apexCount() === 2 && this.boundary.length - k - 1 < 3) return null;
+      return this._placeFusing(site, n);
+    }
     if (n === k + 2) return this._placeJoiningEdge(site, n);
     return this._placeNormal(site, n);
   }
@@ -641,6 +706,29 @@ export class WeaveGraph {
     return record;
   }
 
+  // No apex left: the polygon is the boundary itself, in boundary order. No
+  // vertex, edge or triangle is new, so the strips are untouched; the mesh
+  // just gains its last face and loses its boundary.
+  _placeClosing() {
+    const ring = this.boundary.slice();
+    const record = {
+      kind: "close",
+      polygonId: null,
+      u: null,
+      siteVerts: ring,
+      w: null,
+      midVerts: [],
+      apexVerts: [],
+      triangleIds: [],
+      childCount: 0,
+      parents: this._parentsOf(ring),
+    };
+    record.polygonId = this._addPolygonFace(ring, record);
+    this.boundary = [];
+    this._bumpChildCounts(record);
+    return record;
+  }
+
   // Splice the boundary loop, replacing the contiguous block from vertex
   // `u` to vertex `w` (inclusive on both ends) with `replacement`. Callers
   // that need to fuse u and w into one id must call this BEFORE performing
@@ -677,14 +765,18 @@ export class WeaveGraph {
   // Delete the polygon that "caps" the given boundary vertex, but only if
   // it is still a leaf placement (childCount === 0). Returns true if deleted.
   deleteAt(vertId) {
-    const poly = this.polygonAt(vertId);
-    if (!poly || !poly.record) return false; // can't delete the seed hexagon
+    // On a closed mesh every vertex has two polygons; the only removable
+    // one is the cell that closed it.
+    const poly = this.boundary.length === 0 ? this._closingPolygon() : this.polygonAt(vertId);
+    if (!poly || !poly.record) return false; // can't delete the seed polygon
+    if (!poly.verts.includes(vertId)) return false;
     return this._deleteRecord(poly.record);
   }
 
   _deleteRecord(record) {
     if (record.childCount > 0) return false;
 
+    if (record.kind === "close") return this._undoClose(record);
     if (record.kind === "fuse") return this._undoFuse(record);
     if (record.kind === "joinEdge") return this._undoJoinEdge(record);
     return this._undoNormal(record);
@@ -719,6 +811,14 @@ export class WeaveGraph {
 
   _unbumpChildCounts(record) {
     for (const p of record.parents) p.childCount--;
+  }
+
+  _undoClose(record) {
+    if (this.boundary.length !== 0) return false;
+    this._removePolygonFace(record.polygonId);
+    this.boundary = record.siteVerts.slice();
+    this._unbumpChildCounts(record);
+    return true;
   }
 
   _undoNormal(record) {

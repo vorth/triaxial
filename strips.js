@@ -82,7 +82,7 @@ function buildCrossings(graph) {
 }
 
 // A vertex the graph can't give a proper ring for only exists in a
-// malformed graph (see the fuse bug in CLAUDE.md); give it an empty
+// malformed graph (deletion can still leave one, see CLAUDE.md); give it an empty
 // placeholder so strips simply end there instead of throwing.
 function crossingAt(crossings, v) {
   let c = crossings.get(v);
