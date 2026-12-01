@@ -10,7 +10,7 @@ import assert from "node:assert/strict";
 import { WeaveGraph } from "./weaveGraph.js";
 import { DEFAULT_STRIP_PARAMS as params, buildStripModel, crossingPosition, stripPointAt } from "./strips.js";
 import { seedPlacementPositions } from "./seeding.js";
-import { reconcileStripState } from "./stripState.js";
+import { reconcileStripState, punchStripState } from "./stripState.js";
 import { DEFAULT_RAPIER_PARAMS as rapierParams, initRapier, createWeave, stepWeave, disposeWeave } from "./rapierWeave.js";
 
 before(() => initRapier());
@@ -153,6 +153,78 @@ function maxTwist(w) {
     }
   }
   return (worst * 180) / Math.PI;
+}
+
+// How far a cell's middle stands off the middle of the crossings one step
+// out, along the cell's own normal. The normal's direction comes from the
+// cell's vertex order, so the number survives any rigid motion of the weave
+// and changes sign when the cell is mirrored.
+function bump(g, w, poly) {
+  const at = (v) => {
+    const p = crossingPosition(w.model, w.state, v);
+    return [p.x, p.y, p.z];
+  };
+  const mean = (pts) => pts.reduce((m, p) => [m[0] + p[0] / pts.length, m[1] + p[1] / pts.length, m[2] + p[2] / pts.length], [0, 0, 0]);
+  const pts = poly.verts.map(at);
+  const n = [0, 0, 0];
+  pts.forEach((p, i) => {
+    const q = pts[(i + 1) % pts.length];
+    n[0] += (p[1] - q[1]) * (p[2] + q[2]);
+    n[1] += (p[2] - q[2]) * (p[0] + q[0]);
+    n[2] += (p[0] - q[0]) * (p[1] + q[1]);
+  });
+  const len = Math.hypot(n[0], n[1], n[2]);
+  const inside = new Set(poly.verts);
+  const ring = new Set();
+  for (const [a, b] of g.edges()) {
+    if (inside.has(a) && !inside.has(b)) ring.add(b);
+    if (inside.has(b) && !inside.has(a)) ring.add(a);
+  }
+  const c = mean(pts);
+  const r = mean([...ring].map(at));
+  return ((c[0] - r[0]) * n[0] + (c[1] - r[1]) * n[1] + (c[2] - r[2]) * n[2]) / len;
+}
+
+// Middle of a cell, as main.js gives it to a punch.
+function cellCenter(w, poly) {
+  const c = { x: 0, y: 0, z: 0 };
+  for (const v of poly.verts) {
+    const p = crossingPosition(w.model, w.state, v);
+    c.x += p.x / poly.verts.length;
+    c.y += p.y / poly.verts.length;
+    c.z += p.z / poly.verts.length;
+  }
+  return c;
+}
+
+// Punch a cell and rebuild the world, as main.js does.
+function punch(w, poly, radius = rapierParams.punchRadius) {
+  const moved = punchStripState(w.state, cellCenter(w, poly), radius);
+  disposeWeave(w.weave);
+  w.weave = createWeave(w.model, w.state, rapierParams, params);
+  return moved;
+}
+
+// A hexagon ringed by six more, then the given cells, each placed on the
+// target nearest the middle and given time to relax.
+function patch(extra) {
+  let { g, w } = seed();
+  for (const n of [6, 6, 6, 6, 6, 6, ...extra]) {
+    let best = null;
+    let bestD = Infinity;
+    for (const v of g.placementTargets()) {
+      const p = crossingPosition(w.model, w.state, v);
+      const d = Math.hypot(p.x, p.y, p.z);
+      if (d < bestD) {
+        bestD = d;
+        best = v;
+      }
+    }
+    w = place(g, w, best, n);
+    run(w, 200);
+  }
+  run(w, 600);
+  return { g, w };
 }
 
 // ---- tests ----------------------------------------------------------------
@@ -328,6 +400,120 @@ describe("rapier weave", () => {
     assert.ok(m.stretch < 0.005, `stretch ${m.stretch}`);
     assert.ok(m.spanMax < 1.01, `longest span ${m.spanMax}`);
     assert.equal(flippedCrossings(w), 0);
+    disposeWeave(w.weave);
+  });
+});
+
+describe("punch", () => {
+  test("a punched pentagon curls the other way and stays there", () => {
+    const { g, w } = patch([6, 5, 6, 6]);
+    const cell = [...g.polygons.values()].find((p) => p.verts.length === 5);
+    const before = bump(g, w, cell);
+    assert.ok(Math.abs(before) > 0.3, `the pentagon should stand off its ring: ${before}`);
+
+    assert.ok(punch(w, cell) > 50);
+    const mirrored = bump(g, w, cell);
+    assert.ok(mirrored * before < 0 && Math.abs(mirrored + before) < 0.1, `mirrored at once: ${before} -> ${mirrored}`);
+
+    run(w, 1500); // 25 seconds: long enough to pop back if it were going to
+    const after = bump(g, w, cell);
+    assert.ok(Math.abs(after + before) < 0.1, `still mirrored: ${before} -> ${after}`);
+    const m = measure(w);
+    assert.ok(m.finite);
+    assert.ok(m.stretch < 0.005, `stretch ${m.stretch}`);
+    assert.equal(flippedCrossings(w), 0);
+
+    // and back again
+    punch(w, cell);
+    run(w, 900);
+    assert.ok(Math.abs(bump(g, w, cell) - before) < 0.1, `punched back: ${bump(g, w, cell)}`);
+    assert.equal(flippedCrossings(w), 0);
+    disposeWeave(w.weave);
+  });
+
+  test("a heptagon's saddle swaps its ups and downs", () => {
+    const { g, w } = patch([6, 7, 6, 6]);
+    const cell = [...g.polygons.values()].find((p) => p.verts.length === 7);
+    // heights of the cell's vertices over its own mean plane, along its normal
+    const heights = () => {
+      const pts = cell.verts.map((v) => crossingPosition(w.model, w.state, v));
+      const c = cellCenter(w, cell);
+      const n = [0, 0, 0];
+      pts.forEach((p, i) => {
+        const q = pts[(i + 1) % pts.length];
+        n[0] += (p.y - q.y) * (p.z + q.z);
+        n[1] += (p.z - q.z) * (p.x + q.x);
+        n[2] += (p.x - q.x) * (p.y + q.y);
+      });
+      const len = Math.hypot(n[0], n[1], n[2]);
+      return pts.map((p) => ((p.x - c.x) * n[0] + (p.y - c.y) * n[1] + (p.z - c.z) * n[2]) / len);
+    };
+    const correlation = (a, b) => {
+      let ab = 0;
+      let aa = 0;
+      let bb = 0;
+      a.forEach((x, i) => {
+        ab += x * b[i];
+        aa += x * x;
+        bb += b[i] * b[i];
+      });
+      return ab / Math.sqrt(aa * bb);
+    };
+    const before = heights();
+    assert.ok(Math.max(...before) - Math.min(...before) > 0.1, "the heptagon should be a saddle");
+    punch(w, cell);
+    run(w, 1500);
+    const c = correlation(before, heights());
+    assert.ok(c < -0.7, `saddle pattern against the original: ${c}`);
+    assert.ok(measure(w).stretch < 0.005);
+    assert.equal(flippedCrossings(w), 0);
+    disposeWeave(w.weave);
+  });
+
+  test("a weave that fits inside the radius is mirrored whole, exactly", () => {
+    const { w } = seed(5);
+    run(w, 400);
+    const { state } = w;
+    const lengths = () => {
+      const out = [];
+      for (const st of state.strips) {
+        for (let k = 0; k + 1 < st.nodeCount; k++) {
+          const o = 3 * (st.nodeOffset + k);
+          out.push(Math.hypot(state.position[o + 3] - state.position[o], state.position[o + 4] - state.position[o + 1], state.position[o + 5] - state.position[o + 2]));
+        }
+      }
+      return out;
+    };
+    const before = lengths();
+    const start = Float32Array.from(state.position);
+    const moved = punchStripState(state, { x: 0, y: 0, z: 0 }, 50);
+    assert.equal(moved, state.position.length / 3);
+    lengths().forEach((d, i) => assert.ok(Math.abs(d - before[i]) < 1e-5, `segment ${i}`));
+    let shift = 0;
+    for (let k = 0; k < start.length; k++) shift = Math.max(shift, Math.abs(state.position[k] - start[k]));
+    assert.ok(shift > 0.3, `the dome should have moved: ${shift}`);
+    for (let k = 0; k < state.width.length; k += 3) {
+      assert.ok(Math.abs(Math.hypot(state.width[k], state.width[k + 1], state.width[k + 2]) - 1) < 1e-5);
+    }
+    disposeWeave(w.weave);
+  });
+
+  test("nothing within reach means nothing moves", () => {
+    const { w } = seed();
+    const start = Float32Array.from(w.state.position);
+    assert.equal(punchStripState(w.state, { x: 100, y: 0, z: 0 }, 3), 0);
+    assert.deepEqual(w.state.position, start);
+    disposeWeave(w.weave);
+  });
+
+  test("a flat patch has nothing to turn over", () => {
+    const { w } = patch([]);
+    const start = Float32Array.from(w.state.position);
+    punchStripState(w.state, { x: 0, y: 0, z: 0 }, 3);
+    let shift = 0;
+    for (let k = 0; k < start.length; k++) shift = Math.max(shift, Math.abs(w.state.position[k] - start[k]));
+    // only the over/under offsets, one thickness, are there to mirror
+    assert.ok(shift < 2.5 * params.thickness, `moved ${shift}`);
     disposeWeave(w.weave);
   });
 });

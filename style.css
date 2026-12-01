@@ -68,6 +68,9 @@ html, body {
 .mode-btn.delete-btn.active {
   background: #ff5c5c;
 }
+.mode-btn.punch-btn.active {
+  background: #2f9fd8;
+}
 .mode-btn .n {
   opacity: 0.65;
   font-size: 10px;

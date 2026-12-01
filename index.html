@@ -34,6 +34,7 @@
         <button class="mode-btn" data-n="7">Heptagon<span class="n">7</span></button>
       </div>
       <div class="group">
+        <button class="mode-btn punch-btn" id="punch-mode">Punch</button>
         <button class="mode-btn delete-btn" id="delete-mode">Delete</button>
       </div>
     </div>
@@ -51,6 +52,11 @@
       A design starts from a hexagon. To start from another polygon, choose
       one of the Start over entries in the menu. When only one face is
       missing, click any highlighted vertex to close the mesh.
+    </p>
+    <p>
+      A cell that is not a hexagon makes the weave curl, and which way it
+      curls is left to chance. In Punch mode, click the marker in such a cell
+      to push the weave around it through to the other side.
     </p>
     <p>Drag to rotate, scroll to zoom, right-drag to pan.</p>
   </div>
@@ -105,6 +111,14 @@
         </label>
         <input type="range" id="settleLog10" min="-6" max="-2" step="0.1" />
         <span class="desc">Physics pauses (saving battery) once no node moves more than 10^this per frame; any edit or setting change resumes it. Lower = keeps relaxing longer. <span id="physics-status"></span></span>
+      </div>
+      <div class="tuning-row">
+        <label>
+          <span>Punch Radius</span>
+          <span class="val" data-val="punchRadius"></span>
+        </label>
+        <input type="range" id="punchRadius" min="1.5" max="6" step="0.1" />
+        <span class="desc">How far from a cell's middle a punch reaches, in edge lengths. Too small and the cell pops back; larger turns more of the weave over with it.</span>
       </div>
       <div class="tuning-row">
         <label>

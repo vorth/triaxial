@@ -45,6 +45,10 @@ export const DEFAULT_RAPIER_PARAMS = {
   // was handed to its true constraints (see advanceEase); 0 turns easing off
   settleLog10: -4, // the weave counts as settled (and stops stepping) once no
   // node moves more than 10^settleLog10 per frame; read by main.js, not Rapier
+  punchRadius: 3, // how far from a cell's middle a punch reaches, in edge
+  // lengths (stripState.js punchStripState); read by main.js, not Rapier.
+  // Measured on seven meshes: at 1.5 the cell pops straight back, at 2.5 a
+  // cap of four pentagons still does, at 3 every punch held for 40 seconds
 };
 
 const DT = 1 / 60;

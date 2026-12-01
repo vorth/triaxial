@@ -242,6 +242,36 @@ the browser refuses to load `main.js` as a module ("Origin null is not
 allowed by Access-Control-Allow-Origin"), leaving the app shell with an
 empty canvas. Serve the folder instead (`python3 -m http.server`).
 
+### Punch (stripState.js `punchStripState`)
+
+A cell that is not a hexagon makes the weave curl, and both directions are
+stable: which one it takes is decided by whatever broke the symmetry when
+the cell went in (seeding jitter, the over/under offsets). Two pentagons
+placed one after the other can curl opposite ways, which is rarely what the
+user wants. Punch mode puts a marker in every non-hexagon cell; clicking it
+mirrors the weave around that cell so it curls the other way.
+
+- The mirror is geometric, not a force: every node within `punchRadius` of
+  the cell's middle is reflected through the best-fit plane of the rim (the
+  nodes between 0.6 and 1 radius), fully within half the radius and fading
+  to nothing at the radius. Width vectors are reflected with their
+  segments. Material coordinates and the crossing table don't change, so
+  `main.js` only rebuilds the Rapier world, and easing absorbs the
+  stretched segments in the fade zone. A weave that fits inside the radius
+  is mirrored whole.
+- Mirroring swaps the two passes at each crossing; the crossing joints,
+  which take over/under from `contactSign`, put them back (one thickness)
+  on the rebuild. Measured: no crossing ends up flipped.
+- The radius matters (`punchRadius`, default 3 edge lengths, a slider). At
+  1.5 a punched pentagon pops back within 5 seconds; at 2.5 a cap of four
+  pentagons still pops back; at 3 all seven test meshes (pentagon, square,
+  heptagon, mixed) stayed punched for 40 seconds with stretch under 0.4%.
+  A heptagon has no bump to turn over; its saddle swaps ups and downs.
+- A punch is an edit with `exactPose`: it changes no topology, so undo and
+  redo put every vertex back where the snapshot has it (other edits keep
+  the current pose, see App shell).
+- The mirror uses no face normals, so it is orientation-agnostic.
+
 **Do not assume orientability when reasoning about face normals here** —
 the user flagged early that the eventual mesh editor should support
 non-orientable constructions (e.g. a Klein-bottle-style embedding), so two

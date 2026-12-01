@@ -3,7 +3,7 @@ import { TrackballControls } from "three/addons/controls/TrackballControls.js";
 import { WeaveGraph } from "./weaveGraph.js";
 import { DEFAULT_STRIP_PARAMS, buildStripModel, createRibbonLayout, writeRibbonMesh, crossingPosition } from "./strips.js";
 import { seedPlacementPositions } from "./seeding.js";
-import { reconcileStripState } from "./stripState.js";
+import { reconcileStripState, punchStripState } from "./stripState.js";
 import { DEFAULT_RAPIER_PARAMS, initRapier, createWeave, setWeaveParams, stepWeave, disposeWeave } from "./rapierWeave.js";
 
 // ---------------------------------------------------------------------------
@@ -231,11 +231,13 @@ function snapshot() {
 // current relaxed shape and only vertices the current strips don't have are
 // placed from the snapshot - so undo doesn't snap the mesh to an old pose.
 // A sigma change can't carry over (every crossing would pass through itself).
-function restore(doc, fromScratch = false) {
+// `exactPose` is for edits that only move the weave (a punch): those are
+// undone by putting every vertex back where the snapshot has it.
+function restore(doc, fromScratch = false, exactPose = false) {
   if (doc?.version !== 1 || !doc.graph || !doc.positions) throw new Error("not a weave graph document");
   const positions = new Map(Object.entries(doc.positions).map(([v, [x, y, z]]) => [Number(v), { x, y, z }]));
   graph.loadJSON(doc.graph);
-  const scratch = fromScratch || !stripModel || stripModel.sigma !== doc.sigma;
+  const scratch = fromScratch || exactPose || !stripModel || stripModel.sigma !== doc.sigma;
   if (fromScratch) stripModel = null; // don't inherit colors from an unrelated document
   const seeded = scratch ? positions : new Map([...positions].filter(([v]) => !stripModel.crossings.has(v)));
   rebuildStrips(seeded, scratch, doc.sigma);
@@ -245,7 +247,7 @@ function restore(doc, fromScratch = false) {
 // Run `change` (which returns false if it did nothing) as one undoable step.
 // The change has already happened when the edit is pushed, so the stack's
 // initial redo call is skipped.
-function applyEdit(label, change) {
+function applyEdit(label, change, exactPose = false) {
   const before = snapshot();
   if (!change()) return;
   const after = snapshot();
@@ -254,9 +256,9 @@ function applyEdit(label, change) {
     label,
     redo: () => {
       if (applied) applied = false;
-      else restore(after);
+      else restore(after, false, exactPose);
     },
-    undo: () => restore(before),
+    undo: () => restore(before, false, exactPose),
   });
 }
 
@@ -271,12 +273,16 @@ const targetGeometry = new THREE.SphereGeometry(0.164, 16, 12);
 const targetMaterial = new THREE.MeshStandardMaterial({ color: 0xffffff, emissive: 0xffffff, emissiveIntensity: 0.5, roughness: 0.4 });
 const targetMaterialHover = new THREE.MeshStandardMaterial({ color: 0xffd24c, emissive: 0x6b4a1a, roughness: 0.4 });
 const deleteTargetMaterial = new THREE.MeshStandardMaterial({ color: 0xff5c5c, emissive: 0x6b1a1a, roughness: 0.4 });
+const punchTargetMaterial = new THREE.MeshStandardMaterial({ color: 0x5cc8ff, emissive: 0x1a4a6b, roughness: 0.4 });
 
 const dirLight = new THREE.DirectionalLight(0xffffff, 0.6);
 dirLight.position.set(2, 3, 4);
 scene.add(dirLight);
 
-let targetMeshes = new Map(); // vertexId -> Mesh
+// Targets: a sphere on each vertex a click can act on, keyed by vertex id;
+// in punch mode, one in the middle of each cell that curls the weave, keyed
+// by "cell" + polygon id.
+let targetMeshes = new Map();
 const targetsGroup = new THREE.Group();
 scene.add(targetsGroup);
 
@@ -284,15 +290,23 @@ function rebuildTargets() {
   for (const mesh of targetMeshes.values()) targetsGroup.remove(mesh);
   targetMeshes.clear();
 
-  const isDeleteMode = currentMode.type === "delete";
-  const candidateVerts = isDeleteMode ? graph.deletionTargets() : graph.placementTargets();
-
-  for (const v of candidateVerts) {
-    const mat = isDeleteMode ? deleteTargetMaterial : targetMaterial;
-    const mesh = new THREE.Mesh(targetGeometry, mat.clone());
-    mesh.userData.vertexId = v;
-    targetsGroup.add(mesh);
-    targetMeshes.set(v, mesh);
+  if (currentMode.type === "punch") {
+    for (const id of punchableCells()) {
+      const mesh = new THREE.Mesh(targetGeometry, punchTargetMaterial.clone());
+      mesh.userData.cellId = id;
+      targetsGroup.add(mesh);
+      targetMeshes.set("cell" + id, mesh);
+    }
+  } else {
+    const isDeleteMode = currentMode.type === "delete";
+    const candidateVerts = isDeleteMode ? graph.deletionTargets() : graph.placementTargets();
+    for (const v of candidateVerts) {
+      const mat = isDeleteMode ? deleteTargetMaterial : targetMaterial;
+      const mesh = new THREE.Mesh(targetGeometry, mat.clone());
+      mesh.userData.vertexId = v;
+      targetsGroup.add(mesh);
+      targetMeshes.set(v, mesh);
+    }
   }
   updateHint();
   geometryDirty = true;
@@ -304,9 +318,32 @@ function updateRenderGeometry() {
   writeRibbons();
 
   for (const [v, mesh] of targetMeshes) {
-    const p = crossingPosition(stripModel, stripState, v);
+    const p = mesh.userData.cellId !== undefined ? cellCenter(mesh.userData.cellId) : crossingPosition(stripModel, stripState, v);
     if (p) mesh.position.set(p.x, p.y, p.z);
   }
+}
+
+// Only a hexagon lies flat in the weave; every other cell makes it curl one
+// way or the other, and those are the cells a punch can turn over.
+function punchableCells() {
+  const ids = [];
+  for (const [id, poly] of graph.polygons) if (poly.verts.length !== 6) ids.push(id);
+  return ids;
+}
+
+// Middle of a cell: the mean of its vertices' positions.
+function cellCenter(polygonId) {
+  const poly = graph.polygons.get(polygonId);
+  if (!poly) return null;
+  const c = { x: 0, y: 0, z: 0 };
+  for (const v of poly.verts) {
+    const p = crossingPosition(stripModel, stripState, v);
+    if (!p) return null;
+    c.x += p.x / poly.verts.length;
+    c.y += p.y / poly.verts.length;
+    c.z += p.z / poly.verts.length;
+  }
+  return c;
 }
 
 // ---------------------------------------------------------------------------
@@ -315,6 +352,7 @@ function updateRenderGeometry() {
 
 const polygonGroup = document.getElementById("polygon-group");
 const deleteBtn = document.getElementById("delete-mode");
+const punchBtn = document.getElementById("punch-mode");
 const hint = document.getElementById("hint");
 
 function polygonName(n) {
@@ -325,6 +363,10 @@ function polygonName(n) {
 function updateHint() {
   if (currentMode.type === "delete") {
     hint.textContent = "Click a highlighted vertex to delete its cell (only removable if nothing was built on it).";
+  } else if (currentMode.type === "punch") {
+    hint.textContent = punchableCells().length
+      ? "Click the marker in a cell to punch it: the weave around it is pushed through to curl the other way."
+      : "Nothing to punch: only cells that are not hexagons make the weave curl.";
   } else if (graph.boundary.length === 0) {
     hint.textContent = "The mesh is closed. Undo, or delete the last cell, to keep editing.";
   } else if (graph.closingSize()) {
@@ -339,6 +381,7 @@ function updateHint() {
 function setModePlace(n) {
   currentMode = { type: "place", n };
   deleteBtn.classList.remove("active");
+  punchBtn.classList.remove("active");
   for (const btn of polygonGroup.querySelectorAll(".mode-btn")) {
     btn.classList.toggle("active", parseInt(btn.dataset.n, 10) === n);
   }
@@ -348,6 +391,15 @@ function setModePlace(n) {
 function setModeDelete() {
   currentMode = { type: "delete" };
   deleteBtn.classList.add("active");
+  punchBtn.classList.remove("active");
+  for (const btn of polygonGroup.querySelectorAll(".mode-btn")) btn.classList.remove("active");
+  rebuildTargets();
+}
+
+function setModePunch() {
+  currentMode = { type: "punch" };
+  punchBtn.classList.add("active");
+  deleteBtn.classList.remove("active");
   for (const btn of polygonGroup.querySelectorAll(".mode-btn")) btn.classList.remove("active");
   rebuildTargets();
 }
@@ -356,6 +408,7 @@ for (const btn of polygonGroup.querySelectorAll(".mode-btn[data-n]")) {
   btn.addEventListener("click", () => setModePlace(parseInt(btn.dataset.n, 10)));
 }
 deleteBtn.addEventListener("click", setModeDelete);
+punchBtn.addEventListener("click", setModePunch);
 rebuildTargets();
 
 // Flipping over/under can't be a continuous motion (every crossing would
@@ -397,8 +450,22 @@ function onPointerUp(e) {
   const hits = raycaster.intersectObjects(meshes, false);
   if (hits.length === 0) return;
 
-  const vertexId = hits[0].object.userData.vertexId;
-  handleTargetClick(vertexId);
+  const { vertexId, cellId } = hits[0].object.userData;
+  if (cellId !== undefined) applyEdit("Punch", () => punchAt(cellId), true);
+  else handleTargetClick(vertexId);
+}
+
+// Push the weave around a cell through to the other side (see
+// punchStripState). Only positions change, so the strips and the ribbon
+// buffers stay; the physics world is rebuilt to ease the result in.
+function punchAt(polygonId) {
+  const center = cellCenter(polygonId);
+  if (!center || !punchStripState(stripState, center, solverParams.punchRadius)) return false;
+  disposeWeave(weave);
+  weave = createWeave(stripModel, stripState, solverParams, stripParams);
+  geometryDirty = true;
+  unsettle();
+  return true;
 }
 
 function handleTargetClick(vertexId) {
@@ -463,6 +530,7 @@ const sliders = [
   ["twistStiffness", solverParams, "twistStiffness", DEFAULT_RAPIER_PARAMS, 2],
   ["damping", solverParams, "damping", DEFAULT_RAPIER_PARAMS, 2],
   ["settleLog10", solverParams, "settleLog10", DEFAULT_RAPIER_PARAMS, 1],
+  ["punchRadius", solverParams, "punchRadius", DEFAULT_RAPIER_PARAMS, 1],
   ["strip-width", stripParams, "width", DEFAULT_STRIP_PARAMS, 2],
   ["strip-thickness", stripParams, "thickness", DEFAULT_STRIP_PARAMS, 2],
 ];

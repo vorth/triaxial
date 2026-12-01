@@ -312,6 +312,147 @@ function contactSigns(model, derived) {
   return signs;
 }
 
+// Punch: mirror the part of the weave within `radius` of `center` through
+// the plane of its rim, so a bump there comes out on the other side (and a
+// saddle swaps its ups and downs). Which way a non-hexagon cell curls is
+// decided by whatever broke the symmetry when it was placed, and the two
+// ways are both stable, so this is how the user picks the other one.
+//
+// The rim is the band of nodes between 0.6 and 1 radius; its best-fit plane
+// is the mirror. Nodes within half the radius are mirrored fully and the
+// effect fades to nothing at the radius, so the weave stays continuous. A
+// weave that lies entirely within the radius is mirrored whole. Positions
+// and width vectors are changed in place; material coordinates and the
+// crossing table are not, so the caller only has to rebuild the physics
+// world, which eases the stretched segments back to length. Mirroring
+// swaps the two passes at a crossing; the crossing joints put them back,
+// one thickness, when the world is rebuilt.
+// Returns the number of nodes moved (0: nothing there, or no plane).
+export function punchStripState(state, center, radius) {
+  const pos = state.position;
+  const N = pos.length / 3;
+  const c = [center.x, center.y, center.z];
+  const dist = new Float64Array(N);
+  const inside = [];
+  const rim = [];
+  for (let k = 0; k < N; k++) {
+    dist[k] = Math.hypot(pos[3 * k] - c[0], pos[3 * k + 1] - c[1], pos[3 * k + 2] - c[2]);
+    if (dist[k] < radius) {
+      inside.push(k);
+      if (dist[k] > 0.6 * radius) rim.push(k);
+    }
+  }
+  if (inside.length < 3) return 0;
+  const plane = fitPlane(pos, rim.length >= 8 ? rim : inside);
+  if (!plane) return 0;
+  const { point, normal } = plane;
+
+  const whole = inside.length === N;
+  const weightAt = (d) => {
+    if (whole) return 1;
+    const t = Math.min(Math.max((radius - d) / (0.5 * radius), 0), 1);
+    return t * t * (3 - 2 * t);
+  };
+
+  let moved = 0;
+  for (const k of inside) {
+    const wt = weightAt(dist[k]);
+    if (wt === 0) continue;
+    const h = (pos[3 * k] - point[0]) * normal[0] + (pos[3 * k + 1] - point[1]) * normal[1] + (pos[3 * k + 2] - point[2]) * normal[2];
+    for (let i = 0; i < 3; i++) pos[3 * k + i] -= 2 * wt * h * normal[i];
+    moved++;
+  }
+
+  // width vectors: one per segment, stored at the segment's first node
+  const wd = state.width;
+  for (const st of state.strips) {
+    const m = st.nodeCount;
+    const segs = st.closed ? m : m - 1;
+    for (let j = 0; j < segs; j++) {
+      const a = st.nodeOffset + j;
+      const b = st.nodeOffset + ((j + 1) % m);
+      const wt = weightAt((dist[a] + dist[b]) / 2);
+      if (wt === 0 || (dist[a] >= radius && dist[b] >= radius)) continue;
+      const o = 3 * a;
+      const along = wd[o] * normal[0] + wd[o + 1] * normal[1] + wd[o + 2] * normal[2];
+      const x = [wd[o] - 2 * wt * along * normal[0], wd[o + 1] - 2 * wt * along * normal[1], wd[o + 2] - 2 * wt * along * normal[2]];
+      // make it perpendicular to the moved segment again
+      const d = normalize([pos[3 * b] - pos[o], pos[3 * b + 1] - pos[o + 1], pos[3 * b + 2] - pos[o + 2]], [1, 0, 0]);
+      const dd = dot(x, d);
+      wd.set(normalize([x[0] - dd * d[0], x[1] - dd * d[1], x[2] - dd * d[2]], [wd[o], wd[o + 1], wd[o + 2]]), o);
+    }
+    if (!st.closed && segs > 0) {
+      const last = 3 * (st.nodeOffset + segs - 1);
+      wd.set([wd[last], wd[last + 1], wd[last + 2]], 3 * (st.nodeOffset + m - 1));
+    }
+  }
+  state.prev.set(pos);
+  updateDirectors(state);
+  return moved;
+}
+
+// Least-squares plane through the nodes `ids` of a flat xyz array: their
+// centroid and the direction they spread least in (the eigenvector of the
+// covariance matrix with the smallest eigenvalue, by Jacobi rotations).
+// Null if the nodes don't spread in two directions (a line or a point).
+function fitPlane(pos, ids) {
+  const point = [0, 0, 0];
+  for (const k of ids) for (let i = 0; i < 3; i++) point[i] += pos[3 * k + i] / ids.length;
+  const A = [
+    [0, 0, 0],
+    [0, 0, 0],
+    [0, 0, 0],
+  ];
+  for (const k of ids) {
+    const d = [pos[3 * k] - point[0], pos[3 * k + 1] - point[1], pos[3 * k + 2] - point[2]];
+    for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) A[i][j] += d[i] * d[j];
+  }
+  const V = [
+    [1, 0, 0],
+    [0, 1, 0],
+    [0, 0, 1],
+  ];
+  for (let sweep = 0; sweep < 30; sweep++) {
+    let off = 0;
+    for (const [p, q] of [
+      [0, 1],
+      [0, 2],
+      [1, 2],
+    ]) {
+      off += A[p][q] * A[p][q];
+      if (Math.abs(A[p][q]) < 1e-300) continue;
+      const theta = (A[q][q] - A[p][p]) / (2 * A[p][q]);
+      const t = Math.sign(theta || 1) / (Math.abs(theta) + Math.sqrt(theta * theta + 1));
+      const cs = 1 / Math.sqrt(t * t + 1);
+      const sn = t * cs;
+      for (let k = 0; k < 3; k++) {
+        const akp = A[k][p];
+        const akq = A[k][q];
+        A[k][p] = cs * akp - sn * akq;
+        A[k][q] = sn * akp + cs * akq;
+      }
+      for (let k = 0; k < 3; k++) {
+        const apk = A[p][k];
+        const aqk = A[q][k];
+        A[p][k] = cs * apk - sn * aqk;
+        A[q][k] = sn * apk + cs * aqk;
+      }
+      for (let k = 0; k < 3; k++) {
+        const vkp = V[k][p];
+        const vkq = V[k][q];
+        V[k][p] = cs * vkp - sn * vkq;
+        V[k][q] = sn * vkp + cs * vkq;
+      }
+    }
+    if (off < 1e-24) break;
+  }
+  const order = [0, 1, 2].sort((i, j) => A[i][i] - A[j][j]);
+  // the middle eigenvalue must be clearly positive, or there is no plane
+  if (!(A[order[1]][order[1]] > 1e-9 * Math.max(A[order[2]][order[2]], 1e-30))) return null;
+  const s = order[0];
+  return { point, normal: normalize([V[0][s], V[1][s], V[2][s]]) };
+}
+
 // Ribbon normal per node, N = b x T, with b the average of the node's
 // adjacent segment widths.
 export function updateDirectors(state) {
