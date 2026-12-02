@@ -357,7 +357,7 @@ describe("rapier weave", () => {
   });
 
   test("every starting polygon settles finite, inextensible and woven", () => {
-    for (const n of [3, 4, 5, 7]) {
+    for (const n of [3, 4, 5, 7, 8]) {
       const { w } = seed(n);
       run(w, 400);
       const m = measure(w);

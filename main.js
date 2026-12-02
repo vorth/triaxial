@@ -356,7 +356,14 @@ const punchBtn = document.getElementById("punch-mode");
 const hint = document.getElementById("hint");
 
 function polygonName(n) {
-  return n === 3 ? "triangle" : n === 4 ? "square" : n === 5 ? "pentagon" : n === 6 ? "hexagon" : n === 7 ? "heptagon" : n + "-gon";
+  return { 3: "triangle", 4: "square", 5: "pentagon", 6: "hexagon", 7: "heptagon", 8: "octagon" }[n] || n + "-gon";
+}
+
+// The name with its article: "a hexagon", "an octagon", "an 11-gon".
+function aPolygon(n) {
+  const name = polygonName(n);
+  const vowelSound = /^[aeiou]/.test(name) || /^(8|11|18)/.test(name);
+  return (vowelSound ? "an " : "a ") + name;
 }
 
 // What a click will do, given the mode and the state of the boundary.
@@ -370,11 +377,11 @@ function updateHint() {
   } else if (graph.boundary.length === 0) {
     hint.textContent = "The mesh is closed. Undo, or delete the last cell, to keep editing.";
   } else if (graph.closingSize()) {
-    hint.textContent = `One face is left. Click any highlighted vertex to close the mesh with a ${polygonName(graph.closingSize())}.`;
+    hint.textContent = `One face is left. Click any highlighted vertex to close the mesh with ${aPolygon(graph.closingSize())}.`;
   } else if (graph.apexCount() === 1) {
     hint.textContent = "Nothing more can be placed: one strip end is left on the boundary, and it has nothing to meet. Undo to try another way.";
   } else {
-    hint.textContent = `Click a highlighted vertex to place a ${polygonName(currentMode.n)}.`;
+    hint.textContent = `Click a highlighted vertex to place ${aPolygon(currentMode.n)}.`;
   }
 }
 
@@ -578,12 +585,12 @@ tuningReset.addEventListener("click", () => {
 // <design-app>: menu, files and autosave. Undo/redo goes through applyEdit.
 // ---------------------------------------------------------------------------
 
-const START_POLYGONS = [3, 4, 5, 6, 7];
+const START_POLYGONS = [3, 4, 5, 6, 7, 8];
 
 app.setMenu([
   { id: "flip", label: "Flip over/under" },
   { id: "reset-view", label: "Reset view" },
-  ...START_POLYGONS.map((n, i) => ({ id: `start-${n}`, label: `Start over with a ${polygonName(n)}`, separatorBefore: i === 0 })),
+  ...START_POLYGONS.map((n, i) => ({ id: `start-${n}`, label: `Start over with ${aPolygon(n)}`, separatorBefore: i === 0 })),
 ]);
 
 app.addEventListener("menu-select", (event) => {
@@ -594,7 +601,7 @@ app.addEventListener("menu-select", (event) => {
     controls.reset();
   } else if (id.startsWith("start-")) {
     const n = Number(id.slice("start-".length));
-    applyEdit(`Start over with a ${polygonName(n)}`, () => {
+    applyEdit(`Start over with ${aPolygon(n)}`, () => {
       seed(n);
       rebuildTargets();
       return true;

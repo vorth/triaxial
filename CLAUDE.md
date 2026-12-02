@@ -98,7 +98,7 @@ different apexes to flank it):
   triangles both contain `s`, so merging them would make them share an edge.
 
 A design starts from one polygon of any size (`seedPolygon(n)`; the menu has
-a Start over entry for 3 to 7 sides, and New gives a hexagon). With that and
+a Start over entry for 3 to 8 sides, the same sizes as the toolbar, and New gives a hexagon). With that and
 the closing placement the app can build closed polyhedral weaves: triangle,
 three squares, triangle is the triangular prism, the smallest design that is
 a single strip (18 spans through 9 crossings, each crossed twice).
