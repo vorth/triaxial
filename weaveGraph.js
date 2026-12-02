@@ -66,7 +66,9 @@ export class WeaveGraph {
   // references (a record's parents, a vertex's creator) become polygon ids.
   // Map and Set orders are kept, so a round trip reproduces the graph exactly.
   toJSON() {
-    const polygons = [...this.polygons.values()].map((p) => ({ id: p.id, verts: p.verts.slice() }));
+    // `size` is written only when a cell has been resized, so documents
+    // without resized cells are unchanged
+    const polygons = [...this.polygons.values()].map((p) => (p.size === 1 ? { id: p.id, verts: p.verts.slice() } : { id: p.id, verts: p.verts.slice(), size: p.size }));
     const records = [];
     for (const p of this.polygons.values()) {
       if (!p.record) continue;
@@ -104,7 +106,7 @@ export class WeaveGraph {
       maxId = Math.max(maxId, v);
     }
     for (const p of data.polygons) {
-      this.polygons.set(p.id, { id: p.id, verts: p.verts.slice(), record: records.get(p.id) || null });
+      this.polygons.set(p.id, { id: p.id, verts: p.verts.slice(), record: records.get(p.id) || null, size: p.size > 0 ? p.size : 1 });
       maxId = Math.max(maxId, p.id);
     }
     for (const t of data.triangles) {
@@ -151,9 +153,44 @@ export class WeaveGraph {
   _addPolygonFace(verts, record) {
     const id = freshId();
     const key = "p" + id;
-    this.polygons.set(id, { id, verts: verts.slice(), record });
+    this.polygons.set(id, { id, verts: verts.slice(), record, size: 1 });
     for (const v of verts) this._touchFace(v, key);
     return id;
+  }
+
+  // ---- cell sizes -------------------------------------------------------------
+
+  // A cell's size is the length of its sides, in units of the standard edge
+  // length (1 = as placed). Every edge borders exactly one polygon (and one
+  // weave triangle), so the sizes of the cells fix the length of every strip
+  // span between two crossings; an edge that has no polygon yet (it leads to
+  // an apex) has length 1. The graph only records sizes: the strip state
+  // gives each span that much material (stripState.js).
+  setPolygonSize(polygonId, size) {
+    const poly = this.polygons.get(polygonId);
+    if (!poly || !(size > 0) || !Number.isFinite(size)) return false;
+    poly.size = size;
+    return true;
+  }
+
+  polygonSize(polygonId) {
+    const poly = this.polygons.get(polygonId);
+    return poly ? poly.size : 1;
+  }
+
+  // Map "a_b" (a < b) -> size, for the edges of every resized cell.
+  edgeSizes() {
+    const sizes = new Map();
+    for (const poly of this.polygons.values()) {
+      if (poly.size === 1) continue;
+      const n = poly.verts.length;
+      for (let i = 0; i < n; i++) {
+        const a = poly.verts[i];
+        const b = poly.verts[(i + 1) % n];
+        sizes.set(a < b ? a + "_" + b : b + "_" + a, poly.size);
+      }
+    }
+    return sizes;
   }
 
   _addTriangleFace(verts) {

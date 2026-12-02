@@ -71,6 +71,12 @@ html, body {
 .mode-btn.punch-btn.active {
   background: #2f9fd8;
 }
+.mode-btn.grow-btn.active {
+  background: #2f9e55;
+}
+.mode-btn.shrink-btn.active {
+  background: #d9822b;
+}
 .mode-btn .n {
   opacity: 0.65;
   font-size: 10px;

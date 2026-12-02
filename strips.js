@@ -38,7 +38,7 @@ export const DEFAULT_STRIP_PARAMS = {
   thickness: 0.05, // along the surface normal; also the over/under separation
   apexExtension: 0.3, // how far an open strip runs straight past its end apex
   samplesPerEdge: 8, // nodes per crossing-to-crossing span (derived state)
-  edgeLength: 1, // material length of a strip between neighbouring crossings, as placed
+  edgeLength: 1, // material length of a strip between neighbouring crossings (times the size of the cell the span borders, see WeaveGraph.setPolygonSize)
   nodeSpacing: 0.25, // material spacing of solver-state nodes = Rapier plate length
 };
 
@@ -257,6 +257,7 @@ export function buildStripModel(graph, previous = null, samplesPerEdge = DEFAULT
     crossings,
     crossingCount: crossingIndex,
     spanIndex,
+    spanSize: graph.edgeSizes(), // edge key -> length in edge units, for spans of resized cells
     nodeCount: nodeOffset,
     edgeColor,
     nextColor,

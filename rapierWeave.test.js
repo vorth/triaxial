@@ -517,3 +517,129 @@ describe("punch", () => {
     disposeWeave(w.weave);
   });
 });
+
+// Material length of every span (the strip between two neighbouring
+// crossings), by edge key.
+function spanMaterial(w) {
+  const { model, state } = w;
+  const out = new Map();
+  for (const s of model.strips) {
+    const n = s.verts.length;
+    const slot = (index) => {
+      const c = model.crossings.get(s.verts[index]);
+      return 2 * c.index + c.passes.findIndex((p) => p.strip === s.id && p.index === index);
+    };
+    s.edgeKeys.forEach((key, i) => {
+      let ds = state.passS[slot((i + 1) % n)] - state.passS[slot(i)];
+      if (ds < 0) ds += state.strips[s.id].length;
+      out.set(key, ds);
+    });
+  }
+  return out;
+}
+
+// Resize a cell and rebuild strips and world from the current ones, as
+// main.js does.
+function resize(g, w, polygonId, size) {
+  g.setPolygonSize(polygonId, size);
+  const model = buildStripModel(g, w.model);
+  const state = reconcileStripState(w.model, w.state, model, new Map(), params);
+  disposeWeave(w.weave);
+  return { model, state, weave: createWeave(model, state, rapierParams, params) };
+}
+
+describe("cell sizes", () => {
+  const edgeKeysOf = (poly) => poly.verts.map((a, i) => {
+    const b = poly.verts[(i + 1) % poly.verts.length];
+    return a < b ? a + "_" + b : b + "_" + a;
+  });
+
+  test("a resized cell's spans get that much material, and only they do", () => {
+    let { g, w } = patch([]);
+    const centre = [...g.polygons.values()][0];
+    const own = new Set(edgeKeysOf(centre));
+    const crossings = new Map([...w.model.crossings.keys()].map((v) => [v, crossingPosition(w.model, w.state, v)]));
+
+    w = resize(g, w, centre.id, 1.3);
+    for (const [key, ds] of spanMaterial(w)) {
+      const want = own.has(key) ? 1.3 : 1;
+      assert.ok(Math.abs(ds - want) < 1e-9, `span ${key}: ${ds}, wanted ${want}`);
+    }
+    // nothing has moved yet: the extra material lies along the old curves
+    // (resampling a gently curved strip shifts a crossing by a few
+    // thousandths at most)
+    let shift = 0;
+    for (const [v, before] of crossings) {
+      const p = crossingPosition(w.model, w.state, v);
+      shift = Math.max(shift, Math.hypot(p.x - before.x, p.y - before.y, p.z - before.z));
+    }
+    assert.ok(shift < 0.01, `crossings moved ${shift}`);
+
+    run(w, 900);
+    const m = measure(w);
+    assert.ok(m.finite);
+    assert.ok(m.stretch < 0.005, `stretch ${m.stretch}`);
+    assert.equal(flippedCrossings(w), 0);
+    // the cell's sides have grown (they also curl, so not by the full 30%)
+    for (let i = 0; i < 6; i++) {
+      const a = crossingPosition(w.model, w.state, centre.verts[i]);
+      const b = crossingPosition(w.model, w.state, centre.verts[(i + 1) % 6]);
+      const d = Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
+      assert.ok(d > 1.15 && d < 1.3 + 1e-3, `side ${i}: ${d}`);
+    }
+    disposeWeave(w.weave);
+  });
+
+  test("growing then shrinking back returns a flat patch with unit spans", () => {
+    let { g, w } = patch([]);
+    const centre = [...g.polygons.values()][0];
+    for (const size of [1.21, 0.75, 1]) {
+      w = resize(g, w, centre.id, size);
+      run(w, 600);
+    }
+    for (const [key, ds] of spanMaterial(w)) assert.ok(Math.abs(ds - 1) < 1e-9, `span ${key}: ${ds}`);
+    const m = measure(w);
+    assert.ok(m.stretch < 0.005, `stretch ${m.stretch}`);
+    assert.ok(m.spanMin > 0.98 && m.spanMax < 1.01, `spans ${m.spanMin}..${m.spanMax}`);
+    assert.equal(flippedCrossings(w), 0);
+    disposeWeave(w.weave);
+  });
+
+  test("a cell placed next to a resized one starts at unit size", () => {
+    let { g, w } = patch([]);
+    const centre = [...g.polygons.values()][0];
+    w = resize(g, w, centre.id, 0.8);
+    run(w, 300);
+    const before = new Set(g.polygons.keys());
+    w = place(g, w, g.placementTargets()[0], 5);
+    const added = [...g.polygons.values()].find((p) => !before.has(p.id));
+    const fresh = new Set(edgeKeysOf(added));
+    const own = new Set(edgeKeysOf(centre));
+    for (const [key, ds] of spanMaterial(w)) {
+      if (fresh.has(key)) assert.ok(Math.abs(ds - 1) < 1e-9, `new span ${key}: ${ds}`);
+      if (own.has(key)) assert.ok(Math.abs(ds - 0.8) < 1e-9, `resized span ${key}: ${ds}`);
+    }
+    disposeWeave(w.weave);
+  });
+
+  test("a document with sizes rebuilds from scratch with the same span lengths", () => {
+    let { g, w } = patch([5]);
+    const pent = [...g.polygons.values()].find((p) => p.verts.length === 5);
+    w = resize(g, w, pent.id, 1.4);
+    run(w, 600);
+    // what main.js saves: the graph and every crossing's position
+    const positions = new Map([...w.model.crossings.keys()].map((v) => [v, crossingPosition(w.model, w.state, v)]));
+    const h = new WeaveGraph();
+    h.loadJSON(JSON.parse(JSON.stringify(g.toJSON())));
+    const model = buildStripModel(h);
+    const state = reconcileStripState(null, null, model, positions, params);
+    const reopened = { model, state, weave: createWeave(model, state, rapierParams, params) };
+    const want = spanMaterial(w);
+    for (const [key, ds] of spanMaterial(reopened)) assert.ok(Math.abs(ds - want.get(key)) < 1e-9, `span ${key}: ${ds} vs ${want.get(key)}`);
+    run(reopened, 300);
+    assert.ok(measure(reopened).stretch < 0.005);
+    assert.equal(flippedCrossings(reopened), 0);
+    disposeWeave(w.weave);
+    disposeWeave(reopened.weave);
+  });
+});

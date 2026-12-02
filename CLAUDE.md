@@ -2,7 +2,7 @@
 
 A vanilla-JS, no-build-step Three.js app for designing "weave graphs": polygonal
 cells joined vertex-to-vertex, with a triangle filling every gap between them.
-Open `index.html` directly or serve the directory with any static file server.
+Serve the directory with `python3 serve.py` and open http://localhost:8000.
 
 Run tests with `npm test` (Node's built-in test runner; `npm install` first
 for the one dev dependency, Rapier). Run it after any change to
@@ -18,7 +18,8 @@ and toolbar sit in its default slot, help in `slot="info"`, solver tuning in
 `slot="settings"` (tuning stays in its own localStorage, not the document).
 
 Document = `{ version: 1, graph: WeaveGraph.toJSON(), sigma, positions }`,
-positions being every graph vertex's `crossingPosition`. Every edit goes
+positions being every graph vertex's `crossingPosition` (the graph's
+polygons carry a `size` when a cell has been resized). Every edit goes
 through `applyEdit` in `main.js`: undo/redo restore whole-document snapshots
 rather than calling `deleteAt`. A restore carries surviving strips over
 (`reconcileStripState`) and seeds only the vertices the current strips lack;
@@ -154,8 +155,34 @@ width vector per segment, crossing table `passS`), and the render-only
 ribbon mesh. StripState is the only home of positions: graph vertices are
 located only through `crossingPosition()`, and edits go through
 `reconcileStripState` (span-by-span carry-over; every newly generated span
-gets exactly `edgeLength` = 1 of material, scaled onto the seeded curve,
-because crossings are pinned and a seeded length would be permanent).
+gets exactly its wanted length of material, `edgeLength` = 1 times the size
+of the cell it borders, scaled onto the seeded curve, because crossings are
+pinned and a seeded length would be permanent).
+
+### Cell sizes
+
+Cells need not all be the same size. A cell's **size** is the length of its
+sides in edge lengths (`WeaveGraph.setPolygonSize`, default 1, saved in the
+document's graph only when it is not 1). Every edge borders exactly one
+polygon and one weave triangle, so the cells' sizes fix the length of every
+span; an edge with no polygon yet (it leads to an apex) is 1. A weave
+triangle between cells of different sizes simply has unequal sides.
+
+- The strip model carries the sizes (`model.spanSize`, edge key to size).
+  `planStrip` compares each carried-over span's material with what it
+  should now be: if they differ, the span keeps its curve but is given the
+  new amount of material spread evenly along it, like new material laid on
+  a seeded curve. So a resize is just `rebuildStrips` after changing the
+  size, crossings stay where they are at first, and easing lets the
+  physics push the extra length out (or pull it in).
+- Undo, redo, file open and Flip need nothing special: they go through the
+  same rebuild, and the sizes travel in the graph.
+- Grow and Shrink modes put a marker in every cell; one click is 10%
+  (`RESIZE_STEP`), within 50% to 250%. Measured headless: a hexagon grown
+  30% in a flat patch has sides 1.26 long as the crow flies (the spans
+  curl, the patch buckles 0.7 out of plane), stretch stays under 0.4%, no
+  crossing flips, and shrinking back to 1 returns the flat patch.
+- A new cell always starts at size 1, whatever its neighbours are.
 
 ### Strip frame terminology (use these terms)
 
@@ -240,7 +267,15 @@ click (reproduced in Chrome with `WEBGL_lose_context`).
 Opening `index.html` as a `file://` page does not work in Safari or Chrome:
 the browser refuses to load `main.js` as a module ("Origin null is not
 allowed by Access-Control-Allow-Origin"), leaving the app shell with an
-empty canvas. Serve the folder instead (`python3 -m http.server`).
+empty canvas. Serve the folder instead.
+
+Use `serve.py` rather than `python3 -m http.server`: it sends
+`Cache-Control: no-store`. A plain static server leaves freshness to the
+browser, which then keeps modules that had not changed for days while
+refetching the ones edited today, and the app runs a mix of versions. Seen
+twice: a new `main.js` with an older `index.html` lost the custom menu, and
+a new `main.js` with older `weaveGraph.js`, `strips.js` and `stripState.js`
+showed the Grow and Shrink buttons but no markers, with no error.
 
 ### Punch (stripState.js `punchStripState`)
 

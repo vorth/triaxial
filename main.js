@@ -235,6 +235,7 @@ function snapshot() {
 // undone by putting every vertex back where the snapshot has it.
 function restore(doc, fromScratch = false, exactPose = false) {
   if (doc?.version !== 1 || !doc.graph || !doc.positions) throw new Error("not a weave graph document");
+  resizeNote = "";
   const positions = new Map(Object.entries(doc.positions).map(([v, [x, y, z]]) => [Number(v), { x, y, z }]));
   graph.loadJSON(doc.graph);
   const scratch = fromScratch || exactPose || !stripModel || stripModel.sigma !== doc.sigma;
@@ -274,14 +275,16 @@ const targetMaterial = new THREE.MeshStandardMaterial({ color: 0xffffff, emissiv
 const targetMaterialHover = new THREE.MeshStandardMaterial({ color: 0xffd24c, emissive: 0x6b4a1a, roughness: 0.4 });
 const deleteTargetMaterial = new THREE.MeshStandardMaterial({ color: 0xff5c5c, emissive: 0x6b1a1a, roughness: 0.4 });
 const punchTargetMaterial = new THREE.MeshStandardMaterial({ color: 0x5cc8ff, emissive: 0x1a4a6b, roughness: 0.4 });
+const growTargetMaterial = new THREE.MeshStandardMaterial({ color: 0x6fdc8c, emissive: 0x1a5a2c, roughness: 0.4 });
+const shrinkTargetMaterial = new THREE.MeshStandardMaterial({ color: 0xffa94d, emissive: 0x6b3d0f, roughness: 0.4 });
 
 const dirLight = new THREE.DirectionalLight(0xffffff, 0.6);
 dirLight.position.set(2, 3, 4);
 scene.add(dirLight);
 
 // Targets: a sphere on each vertex a click can act on, keyed by vertex id;
-// in punch mode, one in the middle of each cell that curls the weave, keyed
-// by "cell" + polygon id.
+// in the modes that act on a whole cell (punch, grow, shrink), one in the
+// middle of each cell they apply to, keyed by "cell" + polygon id.
 let targetMeshes = new Map();
 const targetsGroup = new THREE.Group();
 scene.add(targetsGroup);
@@ -290,9 +293,10 @@ function rebuildTargets() {
   for (const mesh of targetMeshes.values()) targetsGroup.remove(mesh);
   targetMeshes.clear();
 
-  if (currentMode.type === "punch") {
-    for (const id of punchableCells()) {
-      const mesh = new THREE.Mesh(targetGeometry, punchTargetMaterial.clone());
+  const cellMode = CELL_MODES[currentMode.type];
+  if (cellMode) {
+    for (const id of cellMode.cells()) {
+      const mesh = new THREE.Mesh(targetGeometry, cellMode.material.clone());
       mesh.userData.cellId = id;
       targetsGroup.add(mesh);
       targetMeshes.set("cell" + id, mesh);
@@ -331,6 +335,29 @@ function punchableCells() {
   return ids;
 }
 
+// A cell's size is the length of its sides in standard edge lengths. One
+// click in grow or shrink mode changes it by RESIZE_STEP, within limits: a
+// cell much under half size has no room for the strips' width, and one much
+// over 2.5 only folds up between its neighbours.
+const RESIZE_STEP = 1.1;
+const MIN_CELL_SIZE = 0.5;
+const MAX_CELL_SIZE = 2.5;
+
+function resizableCells(factor) {
+  const ids = [];
+  for (const [id, poly] of graph.polygons) {
+    if (factor > 1 ? poly.size < MAX_CELL_SIZE - 1e-9 : poly.size > MIN_CELL_SIZE + 1e-9) ids.push(id);
+  }
+  return ids;
+}
+
+// The modes whose targets are cells rather than vertices.
+const CELL_MODES = {
+  punch: { cells: punchableCells, material: punchTargetMaterial },
+  grow: { cells: () => resizableCells(RESIZE_STEP), material: growTargetMaterial },
+  shrink: { cells: () => resizableCells(1 / RESIZE_STEP), material: shrinkTargetMaterial },
+};
+
 // Middle of a cell: the mean of its vertices' positions.
 function cellCenter(polygonId) {
   const poly = graph.polygons.get(polygonId);
@@ -351,8 +378,7 @@ function cellCenter(polygonId) {
 // ---------------------------------------------------------------------------
 
 const polygonGroup = document.getElementById("polygon-group");
-const deleteBtn = document.getElementById("delete-mode");
-const punchBtn = document.getElementById("punch-mode");
+let resizeNote = ""; // what the last grow or shrink click did, for the hint
 const hint = document.getElementById("hint");
 
 function polygonName(n) {
@@ -374,6 +400,13 @@ function updateHint() {
     hint.textContent = punchableCells().length
       ? "Click the marker in a cell to punch it: the weave around it is pushed through to curl the other way."
       : "Nothing to punch: only cells that are not hexagons make the weave curl.";
+  } else if (currentMode.type === "grow" || currentMode.type === "shrink") {
+    const grow = currentMode.type === "grow";
+    const percent = Math.round((RESIZE_STEP - 1) * 100);
+    hint.textContent =
+      `Click the marker in a cell to make its sides ${percent}% ${grow ? "longer" : "shorter"}; click again for more. ` +
+      `Sizes run from ${MIN_CELL_SIZE * 100}% to ${MAX_CELL_SIZE * 100}% of the standard cell.` +
+      (resizeNote ? " " + resizeNote : "");
   } else if (graph.boundary.length === 0) {
     hint.textContent = "The mesh is closed. Undo, or delete the last cell, to keep editing.";
   } else if (graph.closingSize()) {
@@ -385,37 +418,29 @@ function updateHint() {
   }
 }
 
-function setModePlace(n) {
-  currentMode = { type: "place", n };
-  deleteBtn.classList.remove("active");
-  punchBtn.classList.remove("active");
+// The tool buttons, by mode. A button can be missing when the browser has
+// kept an older copy of the page; the rest must still work then.
+const toolButtons = new Map();
+for (const type of ["grow", "shrink", "punch", "delete"]) {
+  const btn = document.getElementById(type + "-mode");
+  if (!btn) continue;
+  toolButtons.set(type, btn);
+  btn.addEventListener("click", () => setMode({ type }));
+}
+
+function setMode(mode) {
+  currentMode = mode;
+  resizeNote = "";
+  for (const [type, btn] of toolButtons) btn.classList.toggle("active", mode.type === type);
   for (const btn of polygonGroup.querySelectorAll(".mode-btn")) {
-    btn.classList.toggle("active", parseInt(btn.dataset.n, 10) === n);
+    btn.classList.toggle("active", mode.type === "place" && parseInt(btn.dataset.n, 10) === mode.n);
   }
   rebuildTargets();
 }
 
-function setModeDelete() {
-  currentMode = { type: "delete" };
-  deleteBtn.classList.add("active");
-  punchBtn.classList.remove("active");
-  for (const btn of polygonGroup.querySelectorAll(".mode-btn")) btn.classList.remove("active");
-  rebuildTargets();
-}
-
-function setModePunch() {
-  currentMode = { type: "punch" };
-  punchBtn.classList.add("active");
-  deleteBtn.classList.remove("active");
-  for (const btn of polygonGroup.querySelectorAll(".mode-btn")) btn.classList.remove("active");
-  rebuildTargets();
-}
-
 for (const btn of polygonGroup.querySelectorAll(".mode-btn[data-n]")) {
-  btn.addEventListener("click", () => setModePlace(parseInt(btn.dataset.n, 10)));
+  btn.addEventListener("click", () => setMode({ type: "place", n: parseInt(btn.dataset.n, 10) }));
 }
-deleteBtn.addEventListener("click", setModeDelete);
-punchBtn.addEventListener("click", setModePunch);
 rebuildTargets();
 
 // Flipping over/under can't be a continuous motion (every crossing would
@@ -458,8 +483,25 @@ function onPointerUp(e) {
   if (hits.length === 0) return;
 
   const { vertexId, cellId } = hits[0].object.userData;
-  if (cellId !== undefined) applyEdit("Punch", () => punchAt(cellId), true);
-  else handleTargetClick(vertexId);
+  if (cellId === undefined) handleTargetClick(vertexId);
+  else if (currentMode.type === "punch") applyEdit("Punch", () => punchAt(cellId), true);
+  else if (currentMode.type === "grow") applyEdit("Grow cell", () => resizeCell(cellId, RESIZE_STEP));
+  else if (currentMode.type === "shrink") applyEdit("Shrink cell", () => resizeCell(cellId, 1 / RESIZE_STEP));
+}
+
+// Change the length of a cell's sides. The graph records the size; the
+// strips are rebuilt from the current ones, which gives every span of that
+// cell its new amount of material along the curve it has now, and the
+// physics then eases the nodes out to their spacing (see planStrip).
+function resizeCell(polygonId, factor) {
+  const size = Math.min(Math.max(graph.polygonSize(polygonId) * factor, MIN_CELL_SIZE), MAX_CELL_SIZE);
+  if (Math.abs(size - graph.polygonSize(polygonId)) < 1e-9) return false;
+  graph.setPolygonSize(polygonId, size);
+  const sides = graph.polygons.get(polygonId).verts.length;
+  resizeNote = `That ${polygonName(sides)} is now ${Math.round(size * 100)}%.`;
+  rebuildStrips(new Map());
+  rebuildTargets();
+  return true;
 }
 
 // Push the weave around a cell through to the other side (see

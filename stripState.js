@@ -77,6 +77,9 @@ function planStrip(strip, oldModel, oldState, newModel, derived, params) {
     const a = verts[j];
     const b = verts[(j + 1) % n];
     const old = oldModel ? oldModel.spanIndex.get(strip.edgeKeys[j]) : null;
+    // material this span should have: one edge length, times the size of
+    // the cell it borders
+    const want = params.edgeLength * (newModel.spanSize.get(strip.edgeKeys[j]) ?? 1);
     if (old) {
       const os = oldModel.strips[old.strip];
       const on = os.verts.length;
@@ -88,15 +91,24 @@ function planStrip(strip, oldModel, oldState, newModel, derived, params) {
       const len = oldState.strips[old.strip].length;
       if (forward && sb < sa) sb += len; // across a closed strip's seam
       if (!forward && sb > sa) sb -= len;
-      pieces.push({ source: oldState, strip: old.strip, dir: forward ? 1 : -1, sa, sb, len: Math.abs(sb - sa), old: true });
+      const have = Math.abs(sb - sa);
+      if (Math.abs(have - want) < 1e-9) {
+        pieces.push({ source: oldState, strip: old.strip, dir: forward ? 1 : -1, sa, sb, len: have, old: true });
+      } else {
+        // The cell this span borders was resized: the span keeps its curve
+        // but gets `want` of material, spread evenly along it. Like new
+        // material it is not `old`: its nodes land closer together or
+        // further apart than their spacing, and the physics eases them out.
+        pieces.push({ source: oldState, strip: old.strip, dir: forward ? 1 : -1, sa, sb, len: want, scale: (sb - sa) / want, old: false });
+      }
     } else {
-      // New material is always one unit edge long, mapped proportionally
+      // New material has exactly its wanted length, mapped proportionally
       // onto the seeded curve (crossings are pinned, so a seeded length
       // would be permanent).
       const sa = derived.passS[passSlot(newModel, a, id, j)];
       let sb = derived.passS[passSlot(newModel, b, id, (j + 1) % n)];
       if (sb < sa) sb += derived.strips[id].length;
-      pieces.push({ source: derived, strip: id, dir: 1, sa, sb, len: params.edgeLength, scale: (sb - sa) / params.edgeLength, old: false });
+      pieces.push({ source: derived, strip: id, dir: 1, sa, sb, len: want, scale: (sb - sa) / want, old: false });
     }
   }
 
@@ -116,7 +128,8 @@ function planStrip(strip, oldModel, oldState, newModel, derived, params) {
     cs[j] = p.old && p.dir === 1 && cs[j + 1] === p.sb ? p.sa : cs[j + 1] - p.len;
   }
   // source coordinate of new coordinate q: old material keeps its arc
-  // length (off + dir * q, exact); new material is scaled onto the seed
+  // length (off + dir * q, exact); new or resized material is scaled onto
+  // its source curve (scale carries the direction)
   pieces.forEach((p, j) => {
     p.off = p.sa - p.dir * cs[j];
     p.src = p.old ? (q) => p.off + p.dir * q : (q) => p.sa + (q - cs[j]) * p.scale;

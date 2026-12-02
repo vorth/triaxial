@@ -536,3 +536,47 @@ describe("closing a mesh", () => {
     assert.equal(g.placePolygon(far.siteVerts[0], k + 2).kind, "joinEdge");
   });
 });
+
+// ---- cell sizes -----------------------------------------------------------
+
+describe("cell sizes", () => {
+  test("cells start at size 1 and an unresized graph serializes as before", () => {
+    const { g } = seedHex();
+    for (const p of g.polygons.values()) assert.equal(g.polygonSize(p.id), 1);
+    assert.equal(g.edgeSizes().size, 0);
+    for (const p of g.toJSON().polygons) assert.deepEqual(Object.keys(p), ["id", "verts"]);
+  });
+
+  test("a resized cell sizes exactly its own edges", () => {
+    const { g, p, hexVerts } = seedHex();
+    const record = place(g, p, hexVerts[0], 5);
+    assert.equal(g.setPolygonSize(record.polygonId, 1.3), true);
+    assert.equal(g.polygonSize(record.polygonId), 1.3);
+    const pent = g.polygons.get(record.polygonId).verts;
+    const sizes = g.edgeSizes();
+    assert.equal(sizes.size, 5);
+    pent.forEach((a, i) => {
+      const b = pent[(i + 1) % 5];
+      assert.equal(sizes.get(a < b ? a + "_" + b : b + "_" + a), 1.3);
+    });
+  });
+
+  test("sizes that are not positive numbers are refused", () => {
+    const { g } = seedHex();
+    const id = [...g.polygons.keys()][0];
+    for (const bad of [0, -1, NaN, Infinity]) assert.equal(g.setPolygonSize(id, bad), false);
+    assert.equal(g.setPolygonSize(12345, 1.2), false);
+    assert.equal(g.polygonSize(id), 1);
+  });
+
+  test("sizes survive a JSON round trip", () => {
+    const { g, p, hexVerts } = seedHex();
+    const record = place(g, p, hexVerts[0], 6);
+    g.setPolygonSize(record.polygonId, 0.8);
+    const h = new WeaveGraph();
+    h.loadJSON(JSON.parse(JSON.stringify(g.toJSON())));
+    assert.equal(h.polygonSize(record.polygonId), 0.8);
+    assert.deepEqual(h.toJSON(), g.toJSON());
+    assert.deepEqual([...h.edgeSizes()], [...g.edgeSizes()]);
+  });
+});
