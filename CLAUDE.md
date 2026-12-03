@@ -17,6 +17,13 @@ Pages (unpinned). It supplies the nav bar, menu, file New/Open/Save
 and toolbar sit in its default slot, help in `slot="info"`, solver tuning in
 `slot="settings"` (tuning stays in its own localStorage, not the document).
 
+Where the browser has no `showSaveFilePicker` (Safari, Firefox),
+design-app saves by downloading under the document's current name without
+asking, so Save as could not name a file. `main.js` supplies a small
+`showSaveFilePicker` of its own for those browsers (a name prompt, then a
+download under that name); browsers with the real one are untouched. It
+can go if design-app gets a name prompt itself.
+
 Document = `{ version: 1, graph: WeaveGraph.toJSON(), sigma, positions }`,
 positions being every graph vertex's `crossingPosition` (the graph's
 polygons carry a `size` when a cell has been resized; the graph has

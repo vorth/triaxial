@@ -923,6 +923,52 @@ tuningReset.addEventListener("click", () => {
 // <design-app>: menu, files and autosave. Undo/redo goes through applyEdit.
 // ---------------------------------------------------------------------------
 
+// Save as, where the browser has no file picker to save with (Safari,
+// Firefox). <design-app> then falls back to downloading the document under
+// the name it already has, "untitled.weave.json" for a new one, without
+// asking: nothing can be saved under a name of the user's choosing, and
+// Safari numbers each further copy (-2, -3). <design-app> does use
+// showSaveFilePicker when there is one, so a small one is supplied here:
+// it asks for the name, and hands back just enough of a file handle to
+// write to, which downloads the text under that name. Where the file lands
+// is up to the browser (its downloads folder, or wherever it is set to ask).
+// Browsers with the real picker (Chrome, Edge) are left alone. If
+// <design-app> grows a name prompt of its own, this can go.
+const DOCUMENT_SUFFIX = ".weave.json";
+if (!("showSaveFilePicker" in globalThis)) {
+  globalThis.showSaveFilePicker = async ({ suggestedName = `untitled${DOCUMENT_SUFFIX}` } = {}) => {
+    const shown = suggestedName.endsWith(DOCUMENT_SUFFIX) ? suggestedName.slice(0, -DOCUMENT_SUFFIX.length) : suggestedName;
+    const typed = prompt("Save as (the file goes to your downloads folder):", shown);
+    if (typed === null || !typed.trim()) throw new DOMException("Save cancelled", "AbortError");
+    // a name, not a path, with the document suffix once
+    let name = typed.trim().replace(/[\\/:*?"<>|]+/g, "-");
+    for (const suffix of [DOCUMENT_SUFFIX, ".json", ".weave"]) {
+      if (name.toLowerCase().endsWith(suffix)) name = name.slice(0, -suffix.length);
+    }
+    name = (name || "untitled") + DOCUMENT_SUFFIX;
+    let text = "";
+    return {
+      name,
+      createWritable: async () => ({
+        write: async (data) => {
+          text = String(data);
+        },
+        close: async () => {
+          const url = URL.createObjectURL(new Blob([text], { type: "application/json" }));
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = name;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          // not at once: Safari can drop a download whose address is taken back too soon
+          setTimeout(() => URL.revokeObjectURL(url), 60000);
+        },
+      }),
+    };
+  };
+}
+
 const START_POLYGONS = [3, 4, 5, 6, 7, 8];
 
 app.setMenu([
