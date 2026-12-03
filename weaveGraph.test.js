@@ -3,8 +3,10 @@
 //
 // Covers the combinatorial/topological model (weaveGraph.js) and placement
 // seeding (seeding.js): placement (normal, joinEdge, fuse, and the
-// too-many-vertices failure) and deletion as the exact structural inverse of
-// each. Strip mechanics are covered in rapierWeave.test.js.
+// too-many-vertices failure), deletion as the exact structural inverse of
+// each (deleteAt), and removing any cell at all (removePolygon, which is
+// what the app's Delete does). Strip mechanics are covered in
+// rapierWeave.test.js.
 
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
@@ -912,5 +914,293 @@ describe("loose pieces", () => {
     g.seedPolygon(4);
     assert.equal(g.boundaries.length, 1);
     assert.equal(new Set(g.pieces().values()).size, 1);
+  });
+});
+
+// ---- removing a cell, whatever was built on it ---------------------------------
+
+// Faces and boundary loops as text, the loops each turned to start at their
+// smallest vertex: equal for two graphs that are the same mesh.
+function meshOf(g) {
+  const faces = [...g.polygons.values(), ...g.triangles.values()].map((f) => f.id + ":" + f.verts.join(",")).sort();
+  const loops = g.boundaries
+    .map((loop) => {
+      const at = loop.indexOf(Math.min(...loop));
+      return [...loop.slice(at), ...loop.slice(0, at)].join(",");
+    })
+    .sort();
+  return { vertices: [...g.vertices.keys()].sort((a, b) => a - b), faces, loops };
+}
+
+// Whether the boundary loops of every piece run the same way round it.
+// Faces are walked side by side, carrying along whether each lists its
+// vertices the same way round the surface as the first (two that agree
+// run along the side they share in opposite directions); every boundary
+// edge then runs either with its triangle or against it, and within one
+// piece all of them must do the same.
+function loopsAgree(g) {
+  const key = (a, b) => (a < b ? a + "_" + b : b + "_" + a);
+  const onEdge = new Map();
+  const note = (face) => {
+    face.verts.forEach((a, i) => {
+      const b = face.verts[(i + 1) % face.verts.length];
+      if (!onEdge.has(key(a, b))) onEdge.set(key(a, b), []);
+      onEdge.get(key(a, b)).push({ face, forward: a < b });
+    });
+  };
+  for (const p of g.polygons.values()) note(p);
+  for (const t of g.triangles.values()) note(t);
+  const runs = new Set();
+  for (const loop of g.boundaries) loop.forEach((a, i) => runs.add(a + ">" + loop[(i + 1) % loop.length]));
+  const agrees = new Map();
+  for (const root of g.polygons.values()) {
+    if (agrees.has(root)) continue;
+    agrees.set(root, true);
+    const queue = [root];
+    let sense = null;
+    while (queue.length) {
+      const face = queue.shift();
+      const same = agrees.get(face);
+      const n = face.verts.length;
+      for (let i = 0; i < n; i++) {
+        const [a, b] = [face.verts[i], face.verts[(i + 1) % n]];
+        const sharing = onEdge.get(key(a, b));
+        if (sharing.length === 1) {
+          const withTriangle = runs.has(a + ">" + b) === same;
+          if (sense === null) sense = withTriangle;
+          else if (sense !== withTriangle) return false;
+          continue;
+        }
+        const mine = sharing.find((x) => x.face === face);
+        const theirs = sharing.find((x) => x.face !== face);
+        if (agrees.has(theirs.face)) continue;
+        agrees.set(theirs.face, mine.forward !== theirs.forward ? same : !same);
+        queue.push(theirs.face);
+      }
+    }
+  }
+  return true;
+}
+
+// A hexagon with six more round it: the first is then in the middle.
+function flower() {
+  const g = new WeaveGraph();
+  const { hexVerts } = g.seedHexagon();
+  const middle = g.polygonAt(hexVerts[0]).id;
+  for (const v of hexVerts) assert.ok(g.placePolygon(v, 6), "a petal on every corner");
+  return { g, hexVerts, middle };
+}
+
+describe("removing a cell", () => {
+  for (const [n, kind] of [
+    [6, "normal"],
+    [5, "normal"],
+    [4, "joinEdge"],
+  ]) {
+    test(`a ${kind} cell nothing was built on: the same mesh as deleting it (n=${n})`, () => {
+      const g = new WeaveGraph();
+      const { hexVerts } = g.seedHexagon();
+      g.placePolygon(hexVerts[0], 6);
+      const record = g.placePolygon(findNestingSite(g, 2).siteVerts[0], n);
+      assert.equal(record.kind, kind);
+      const deleted = copyOf(g);
+      assert.ok(deleted.deleteAt(record.u));
+      const removed = g.removePolygon(record.polygonId);
+      assert.deepEqual(removed.verts, [record.u, ...record.siteVerts, record.w, ...record.midVerts]);
+      assert.deepEqual([...removed.triangleIds].sort(), [...record.triangleIds].sort());
+      assert.deepEqual([...removed.vertexIds].sort(), [...record.midVerts, ...record.apexVerts].sort());
+      assert.deepEqual(meshOf(g), meshOf(deleted));
+      assertWellFormedWithBoundaries(g);
+    });
+  }
+
+  test("a cell that was built on goes; what was built on it stays, as a piece of its own", () => {
+    const { g, hexVerts } = seedHex();
+    const first = g.placePolygon(hexVerts[0], 6);
+    // on the corner of the first furthest from everything else
+    const second = g.placePolygon(first.midVerts[1], 6);
+    assert.deepEqual(g.nestingSiteAt(first.midVerts[1]), null, "that corner is closed in now");
+    assert.equal(g.deleteAt(first.u), false, "deleteAt will not: it has a child");
+    const removed = g.removePolygon(first.polygonId);
+    assert.ok(removed);
+    assert.ok(!g.polygons.has(first.polygonId));
+    assert.ok(g.polygons.has(second.polygonId));
+    assert.equal(g.polygons.size, 2);
+    assertWellFormedWithBoundaries(g);
+    assert.ok(loopsAgree(g));
+    // the second cell touched nothing but the first
+    assert.equal(new Set(g.pieces().values()).size, 2);
+    assert.equal(g.boundaries.length, 2);
+    // every side of the second cell still has its triangle, each with a free end
+    assert.deepEqual(g.boundaries.map((loop) => loop.length).sort(), [12, 12]);
+    assert.equal(g.apexCount(), 12);
+    assert.deepEqual(copyOf(g).toJSON(), g.toJSON());
+    // and both pieces can be built on
+    for (const v of g.polygons.get(second.polygonId).verts) assert.ok(g.placementTargets().includes(v));
+    assert.ok(g.placePolygon(g.polygons.get(second.polygonId).verts[0], 6));
+    assertWellFormedWithBoundaries(g);
+  });
+
+  test("the first cell can go like any other, but the last cell stays", () => {
+    const { g, hexVerts } = seedHex();
+    const seedId = g.polygonAt(hexVerts[0]).id;
+    const placed = g.placePolygon(hexVerts[0], 5);
+    assert.ok(g.removePolygon(seedId));
+    assert.deepEqual([...g.polygons.keys()], [placed.polygonId]);
+    assert.equal(g.boundaries.length, 1);
+    assert.equal(g.boundary.length, 10);
+    assertWellFormedWithBoundaries(g);
+    assert.equal(g.removePolygon(placed.polygonId), null);
+    assert.equal(g.removePolygon(12345), null);
+    assert.equal(g.polygons.size, 1);
+  });
+
+  test("a cell from the middle leaves a hole with a loop of its own, which a cell fills again", () => {
+    const { g, hexVerts, middle } = flower();
+    for (const v of hexVerts) assert.equal(g.vertexKind(v), "interior");
+    const outer = g.boundary.slice();
+    const removed = g.removePolygon(middle);
+    assert.deepEqual(removed.triangleIds, [], "every triangle round it borders two petals");
+    assert.deepEqual(removed.vertexIds, []);
+    assert.equal(g.boundaries.length, 2);
+    assert.deepEqual(g.boundaries[0], outer, "the outer loop is as it was");
+    assert.deepEqual([...g.boundaries[1]].sort(), [...hexVerts].sort());
+    assertWellFormedWithBoundaries(g);
+    assert.ok(loopsAgree(g), "the hole runs the same way round the surface as the outer loop");
+    // no strip end on the hole: only a hexagon fits
+    assert.equal(g.closingSize(hexVerts[0]), 6);
+    const closed = g.placePolygon(hexVerts[2], 6);
+    assert.equal(closed.kind, "close");
+    assert.deepEqual(g.boundaries, [outer]);
+    assertWellFormedWithBoundaries(g);
+  });
+
+  test("with a petal gone as well, its neighbours still touch tip to tip where its inner corner was", () => {
+    const { g, hexVerts, middle } = flower();
+    g.removePolygon(middle);
+    const petals = [...g.polygons.keys()];
+    assert.ok(g.removePolygon(petals[0]));
+    // the triangles either side of that corner each border a neighbour:
+    // both stay, the corner with them, and the ring of five is still a ring
+    assert.equal(g.boundaries.length, 2, "the hole is still closed off");
+    const corner = hexVerts.find((v) => g.faceCount(v) === 2);
+    assert.ok(corner !== undefined, "one corner of the hole has only two triangles left");
+    assert.deepEqual(g.boundaries.map((loop) => loop.filter((v) => v === corner).length), [1, 1], "it is on both loops");
+    assertWellFormedWithBoundaries(g);
+    assert.ok(loopsAgree(g));
+    // the next petal gone too: the triangle between the two has no cell
+    // left, and the hole opens to the outside
+    assert.ok(g.removePolygon(petals[1]));
+    assert.equal(g.boundaries.length, 1);
+    assertWellFormedWithBoundaries(g);
+    assert.ok(loopsAgree(g));
+  });
+
+  test("a cell that fused two strip ends leaves them one vertex, on the boundary twice", () => {
+    const g = new WeaveGraph();
+    const { hexVerts } = g.seedHexagon();
+    g.placePolygon(hexVerts[0], 6);
+    const record = g.placePolygon(findNestingSite(g, 2).siteVerts[0], 3);
+    assert.equal(record.kind, "fuse");
+    const vertices = g.vertices.size;
+    assert.ok(g.removePolygon(record.polygonId));
+    assert.equal(g.vertices.size, vertices, "no vertex comes or goes");
+    assert.equal(g.faceCount(record.fusedId), 2);
+    // once on the outer loop, once on the three-sided hole the cell left
+    assert.deepEqual(g.boundaries.map((loop) => loop.filter((v) => v === record.fusedId).length), [1, 1]);
+    assert.equal(g.boundaries[1].length, 3);
+    assertWellFormedWithBoundaries(g);
+    assert.ok(loopsAgree(g));
+    // the same triangle fits there again
+    const again = g.placePolygon(record.siteVerts[0], 3);
+    assert.equal(again.kind, "close");
+    assert.equal(g.faceCount(record.fusedId), 3);
+    assert.equal(g.boundaries.length, 1);
+    assertWellFormedWithBoundaries(g);
+  });
+
+  test("a cell enclosed by joining strip ends goes, and the join stays", () => {
+    const { g, hexVerts } = seedHex();
+    g.placePolygon(hexVerts[0], 6);
+    const joined = g.joinApexes([endsAcrossNotch(g, 2)]);
+    assert.equal(joined.polygonIds.length, 1, "the notch closed into a cell");
+    const deleted = copyOf(g);
+    const cell = g.polygons.get(joined.polygonIds[0]);
+    assert.ok(deleted.deleteAt(cell.verts.find((v) => v !== joined.welds[0].kept)));
+    const before = g.vertices.size;
+    assert.ok(g.removePolygon(cell.id));
+    assert.equal(g.vertices.size, before);
+    assert.equal(g.faceCount(joined.welds[0].kept), 2, "still joined");
+    assert.deepEqual(meshOf(g), meshOf(deleted), "as deleteAt leaves it");
+    assertWellFormedWithBoundaries(g);
+    assert.ok(loopsAgree(g));
+  });
+
+  test("the placement records go with it: deleteAt has nothing to go on afterwards", () => {
+    const { g, hexVerts } = seedHex();
+    const first = g.placePolygon(hexVerts[0], 6);
+    const leaf = g.placePolygon(hexVerts[3], 6);
+    g.removePolygon(first.polygonId);
+    assert.equal(g.polygons.get(leaf.polygonId).record, null);
+    assert.equal(g.deleteAt(leaf.u), false);
+    assert.deepEqual(g.toJSON().records, []);
+    assert.deepEqual(g.toJSON().createdBy, []);
+    // cells placed from here on have records again, and removing works on
+    assert.ok(g.placePolygon(g.placementTargets()[0], 6));
+    assert.ok(g.removePolygon(leaf.polygonId));
+    assertWellFormedWithBoundaries(g);
+  });
+
+  test("random building, joining and removing keeps the mesh well formed and its loops agreeing", () => {
+    let seed = 20261203;
+    const random = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
+    const pick = (list) => list[Math.floor(random() * list.length)];
+    let removed = 0;
+    let fromTheMiddle = 0;
+    let builtAfter = 0;
+    for (let build = 0; build < 120; build++) {
+      const g = new WeaveGraph();
+      g.seedPolygon(pick([4, 5, 6, 6, 6, 8]));
+      let removedHere = false;
+      for (let step = 0; step < 40; step++) {
+        const r = random();
+        let did = false;
+        if (r < 0.12 && g.apexCount() >= 2) {
+          const ends = g.apexVertices();
+          const pair = [pick(ends), pick(ends)];
+          did = pair[0] !== pair[1] && !g.joinApexes([pair], true).error && !g.joinApexes([pair]).error;
+        } else if (r < 0.15) {
+          g.addPiece(pick([5, 6, 8]));
+          did = true;
+        } else if (r < 0.4 && g.polygons.size > 1) {
+          const cell = pick([...g.polygons.values()]);
+          if (cell.verts.every((v) => !g.onBoundary(v))) fromTheMiddle++;
+          assert.ok(g.removePolygon(cell.id));
+          removed++;
+          removedHere = true;
+          did = true;
+          assertWellFormedWithBoundaries(g);
+          assert.ok(loopsAgree(g), `build ${build} step ${step}`);
+          assert.deepEqual(copyOf(g).toJSON(), g.toJSON());
+        } else {
+          const targets = g.placementTargets();
+          if (!targets.length) continue;
+          const v = pick(targets);
+          const site = g.nestingSiteAt(v);
+          if (site && site.apexLeft === site.apexRight) continue; // the single-apex bug (CLAUDE.md)
+          did = !!g.placePolygon(v, g.closingSize(v) || pick([4, 5, 6, 6, 6, 7, 8]));
+          if (did && removedHere) builtAfter++;
+        }
+        if (!did) continue;
+        // placing a triangle or a square can run into the known fuse bug
+        // (two triangles sharing an edge): leave such a build there
+        const edges = new Map();
+        for (const t of g.triangles.values()) t.verts.forEach((a, i) => { const b = t.verts[(i + 1) % 3]; const k = a < b ? a + "_" + b : b + "_" + a; edges.set(k, (edges.get(k) || 0) + 1); });
+        if ([...edges.values()].some((c) => c > 1)) break;
+      }
+    }
+    assert.ok(removed > 500, `cells removed: ${removed}`);
+    assert.ok(fromTheMiddle > 10, `of them from the middle: ${fromTheMiddle}`);
+    assert.ok(builtAfter > 500, `placements after a removal: ${builtAfter}`);
   });
 });

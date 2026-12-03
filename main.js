@@ -331,8 +331,8 @@ dirLight.position.set(2, 3, 4);
 scene.add(dirLight);
 
 // Targets: a sphere on each vertex a click can act on, keyed by vertex id;
-// in the modes that act on a whole cell (punch, grow, shrink), one in the
-// middle of each cell they apply to, keyed by "cell" + polygon id.
+// in the modes that act on a whole cell (punch, grow, shrink, delete), one
+// in the middle of each cell they apply to, keyed by "cell" + polygon id.
 let targetMeshes = new Map();
 const targetsGroup = new THREE.Group();
 scene.add(targetsGroup);
@@ -374,11 +374,8 @@ function rebuildTargets() {
       targetMeshes.set("cell" + id, mesh);
     }
   } else {
-    const isDeleteMode = currentMode.type === "delete";
-    const candidateVerts = isDeleteMode ? graph.deletionTargets() : graph.placementTargets();
-    for (const v of candidateVerts) {
-      const mat = isDeleteMode ? deleteTargetMaterial : targetMaterial;
-      const mesh = new THREE.Mesh(targetGeometry, mat.clone());
+    for (const v of graph.placementTargets()) {
+      const mesh = new THREE.Mesh(targetGeometry, targetMaterial.clone());
       mesh.userData.vertexId = v;
       targetsGroup.add(mesh);
       targetMeshes.set(v, mesh);
@@ -604,7 +601,13 @@ const CELL_MODES = {
   punch: { cells: punchableCells, material: punchTargetMaterial },
   grow: { cells: () => resizableCells(RESIZE_STEP), material: growTargetMaterial },
   shrink: { cells: () => resizableCells(1 / RESIZE_STEP), material: shrinkTargetMaterial },
+  delete: { cells: deletableCells, material: deleteTargetMaterial },
 };
+
+// Every cell can be deleted but the last one of the design.
+function deletableCells() {
+  return graph.polygons.size > 1 ? [...graph.polygons.keys()] : [];
+}
 
 // Middle of a cell: the mean of its vertices' positions.
 function cellCenter(polygonId) {
@@ -643,7 +646,9 @@ function aPolygon(n) {
 // What a click will do, given the mode and the state of the boundary.
 function updateHint() {
   if (currentMode.type === "delete") {
-    hint.textContent = "Click a highlighted vertex to delete its cell (only removable if nothing was built on it).";
+    hint.textContent = deletableCells().length
+      ? "Click the marker in a cell to delete it. Any cell can go; what was built on it stays."
+      : "The last cell cannot be deleted. To begin again, choose a Start over entry in the menu.";
   } else if (currentMode.type === "punch") {
     hint.textContent = punchableCells().length
       ? "Click the marker in a cell to punch it: the weave around it is pushed through to curl the other way."
@@ -658,7 +663,7 @@ function updateHint() {
   } else if (currentMode.type === "join") {
     hint.textContent = joinHint();
   } else if (graph.isClosed()) {
-    hint.textContent = "The mesh is closed. Undo, or delete the last cell, to keep editing.";
+    hint.textContent = "The mesh is closed. Undo, or delete a cell, to keep editing.";
   } else if (graph.concaveVertices().length === 0 && graph.closingSize()) {
     hint.textContent =
       graph.boundaries.length === 1
@@ -770,6 +775,7 @@ function onPointerUp(e) {
   else if (currentMode.type === "punch") applyEdit("Punch", () => punchAt(cellId), true);
   else if (currentMode.type === "grow") applyEdit("Grow cell", () => resizeCell(cellId, RESIZE_STEP));
   else if (currentMode.type === "shrink") applyEdit("Shrink cell", () => resizeCell(cellId, 1 / RESIZE_STEP));
+  else if (currentMode.type === "delete") applyEdit("Delete cell", () => deleteCell(cellId));
 }
 
 // Change the length of a cell's sides. The graph records the size; the
@@ -805,8 +811,6 @@ function handleTargetClick(vertexId) {
     // a ring with no strip end left has only one possible polygon, whatever is selected
     const n = graph.closingSize(vertexId) || currentMode.n;
     applyEdit(`Place ${polygonName(n)}`, () => placeAt(vertexId, n));
-  } else if (currentMode.type === "delete") {
-    applyEdit("Delete cell", () => deleteAt(vertexId));
   }
 }
 
@@ -833,8 +837,11 @@ function placeAt(vertexId, n) {
   return true;
 }
 
-function deleteAt(vertexId) {
-  if (!graph.deleteAt(vertexId)) return false;
+// Delete a cell, whatever was built on it (see WeaveGraph.removePolygon).
+// Faces only go, so no vertex is new and nothing needs seeding: the strips
+// that are left carry over where they are.
+function deleteCell(polygonId) {
+  if (!graph.removePolygon(polygonId)) return false;
   rebuildStrips(new Map());
   rebuildTargets();
   return true;

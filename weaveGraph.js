@@ -23,6 +23,9 @@
 // polygon placed on them. We track this with a simple child-count on each
 // record; placing on a fresh vertex (or a fused vertex) increments the
 // parent's childCount, and deletion is only allowed when childCount === 0.
+// That is deleteAt. The app deletes with removePolygon instead, which takes
+// any cell out, whatever was built on it, needs no records and drops them
+// all (see "removing a cell").
 //
 // Each boundary vertex's "kind" is derived on demand from how many faces
 // currently reference it:
@@ -37,6 +40,8 @@ let nextId = 1;
 function freshId() {
   return nextId++;
 }
+
+const edgeKey = (a, b) => (a < b ? a + "_" + b : b + "_" + a);
 
 export class WeaveGraph {
   constructor() {
@@ -1081,6 +1086,280 @@ export class WeaveGraph {
 
   _bumpChildCounts(record) {
     for (const p of record.parents) p.childCount++;
+  }
+
+  // ---- removing a cell ---------------------------------------------------------
+
+  // Remove a cell, whatever has been built on it since. Faces only ever go;
+  // none is changed:
+  //  - the polygon goes;
+  //  - a weave triangle goes with it if the cell was the only polygon it
+  //    touched (the triangles standing on the cell's free sides). A triangle
+  //    that still borders another cell stays, and its side that faced this
+  //    cell is boundary now;
+  //  - a vertex left with no face goes.
+  // In terms of the strips: the spans that only this cell needed are taken
+  // out, and no strip is cut anywhere else. The boundary loops are then
+  // traced afresh (_retraceBoundaries).
+  //
+  // Any cell can go, in the middle of a mesh too (that leaves a hole, with a
+  // loop of its own), and a piece may fall in two. Only the last cell of the
+  // whole design cannot be removed.
+  //
+  // A corner of the cell can be left with nothing but two triangles, tip to
+  // tip: the same thing joinApexes makes of two strip ends, a vertex on the
+  // boundary twice, where two strips still cross and a cell can be placed
+  // on either side. That happens where the cell was placed by fusing two
+  // ends, where it sat on a join, and where the cells since built on its
+  // two neighbouring ends are all that is left around the corner. The two
+  // tips stay one vertex. (Splitting them into two free ends was tried: it
+  // leaves four strip ends lying exactly on top of each other, and strips
+  // that collide jam there.)
+  //
+  // For a cell nothing was built on this gives the same mesh as deleteAt,
+  // the exact inverse of its placement, except that deleteAt takes the two
+  // ends of a fuse apart again. The placement records are dropped for every
+  // cell, though: they describe a history the mesh no longer has, so
+  // deleteAt has nothing to go on afterwards.
+  //
+  // Returns null if nothing was removed, otherwise { polygonId, verts,
+  // triangleIds, vertexIds }: the cell's vertices, and the triangles and
+  // vertices removed with it.
+  removePolygon(polygonId) {
+    const poly = this.polygons.get(polygonId);
+    if (!poly || this.polygons.size <= 1) return null;
+    const verts = poly.verts.slice();
+    const n = verts.length;
+    // the triangle standing on each side of the cell
+    const sides = verts.map((a, i) => this._triangleOnEdge(a, verts[(i + 1) % n]));
+    // which way a loop made only of the cell's own sides is to run
+    const withCell = this._holeRunsWithCell(polygonId);
+    const before = this.boundaries;
+    this._removePolygonFace(polygonId);
+
+    const polygonEdges = this._polygonEdgeKeys();
+    const triangleIds = [];
+    const touched = new Set(verts);
+    for (const tri of new Set(sides)) {
+      if (!tri) continue;
+      const held = tri.verts.some((a, i) => polygonEdges.has(edgeKey(a, tri.verts[(i + 1) % 3])));
+      if (held) continue;
+      for (const v of tri.verts) touched.add(v);
+      this._removeTriangleFace(tri.id);
+      triangleIds.push(tri.id);
+    }
+    const vertexIds = [];
+    for (const v of touched) {
+      if (this.faceCount(v) > 0) continue;
+      this.vertices.delete(v);
+      this._faceCountAt.delete(v);
+      this._facesAt.delete(v);
+      vertexIds.push(v);
+    }
+
+    for (const p of this.polygons.values()) p.record = null;
+    this._createdBy.clear();
+    this.boundaries = this._retraceBoundaries(before, (loop) => {
+      const at = verts.indexOf(loop[0]);
+      const runsWithCell = verts[(at + 1) % n] === loop[1 % loop.length];
+      return runsWithCell !== withCell;
+    });
+    return { polygonId, verts, triangleIds, vertexIds };
+  }
+
+  // "a_b" for every side of every polygon.
+  _polygonEdgeKeys() {
+    const keys = new Set();
+    for (const p of this.polygons.values()) {
+      p.verts.forEach((a, i) => keys.add(edgeKey(a, p.verts[(i + 1) % p.verts.length])));
+    }
+    return keys;
+  }
+
+  // The triangle that has both a and b (the one standing on that side of a
+  // polygon), or null.
+  _triangleOnEdge(a, b) {
+    for (const key of this._facesAt.get(a) || []) {
+      if (key[0] !== "t") continue;
+      const tri = this.triangles.get(parseInt(key.slice(1), 10));
+      if (tri && tri.verts.includes(b)) return tri;
+    }
+    return null;
+  }
+
+  // The boundary loops after faces have been removed, from the faces that
+  // are left and the loops there were before.
+  //
+  // A boundary edge is a side of a weave triangle that no polygon shares.
+  // At an ordinary boundary vertex two of them meet and the loop runs from
+  // one to the other. Where two triangles meet tip to tip (joined strip
+  // ends open on both sides, or what removePolygon can leave of a cell's
+  // corner) there are four, and the boundary passes twice, each time from
+  // one triangle to the other. A pass that `previous` has is kept;
+  // removing a cell opens at most one more at such a vertex, and that one
+  // is the two edges left over.
+  //
+  // Direction. Loops have one: nestingSiteAt's left and right, and the ring
+  // order joinApexes welds in, go by it, and the loops of one piece have to
+  // agree with each other (they all run the same way round the surface, as
+  // seen from one side of it) or a join between two of them comes out
+  // twisted. Nothing in the faces records that side: neither triangles nor
+  // polygons keep their vertices in a dependable order. So a new loop takes
+  // its direction from the old one wherever it still has an edge of it;
+  // a loop made only of new edges (the hole left by a cell from the middle
+  // of a mesh) is given `fresh`, a function from the undirected loop to
+  // whether to turn it round.
+  //
+  // Loops come in the order of the old loops they share an edge with, each
+  // starting where it first meets that old loop; new ones follow.
+  _retraceBoundaries(previous, fresh = () => false) {
+    const polygonEdges = this._polygonEdgeKeys();
+    const ends = new Map(); // vertex -> [edge]
+    const edges = [];
+    for (const tri of this.triangles.values()) {
+      for (let i = 0; i < 3; i++) {
+        const a = tri.verts[i];
+        const b = tri.verts[(i + 1) % 3];
+        if (polygonEdges.has(edgeKey(a, b))) continue;
+        const edge = { a, b, used: false };
+        for (const v of [a, b]) {
+          if (!ends.has(v)) ends.set(v, []);
+          ends.get(v).push(edge);
+        }
+        edges.push(edge);
+      }
+    }
+    const rank = new Map(); // "a>b" -> where that edge was in the old loops
+    const through = new Map(); // "a>b" -> the vertex after b in its old loop
+    let count = 0;
+    for (const loop of previous) {
+      loop.forEach((a, i) => {
+        const b = loop[(i + 1) % loop.length];
+        const c = loop[(i + 2) % loop.length];
+        rank.set(a + ">" + b, count++);
+        through.set(a + ">" + b, c);
+        through.set(c + ">" + b, a);
+      });
+    }
+    const other = (edge, v) => (edge.a === v ? edge.b : edge.a);
+    const passes = new Map(); // vertex with four edges -> Map edge -> the edge it runs on to
+    const passAt = (at) => {
+      if (passes.has(at)) return passes.get(at);
+      const here = ends.get(at);
+      const pass = new Map();
+      for (const e of here) {
+        const f = here.find((x) => x !== e && !pass.has(x) && through.get(other(e, at) + ">" + at) === other(x, at));
+        if (f && !pass.has(e)) {
+          pass.set(e, f);
+          pass.set(f, e);
+        }
+      }
+      const rest = here.filter((e) => !pass.has(e));
+      if (rest.length === 2) {
+        pass.set(rest[0], rest[1]);
+        pass.set(rest[1], rest[0]);
+      }
+      passes.set(at, pass);
+      return pass;
+    };
+    const loops = [];
+    for (const first of edges) {
+      if (first.used) continue;
+      let loop = [];
+      let from = first.a;
+      for (let edge = first; edge && !edge.used; ) {
+        edge.used = true;
+        loop.push(from);
+        const at = other(edge, from);
+        const here = ends.get(at);
+        const next = here.length === 2 ? (here[0] === edge ? here[1] : here[0]) : passAt(at).get(edge);
+        from = at;
+        edge = next;
+      }
+      // which way round: with the old loops, where it has an edge of them
+      let turn = null;
+      let best = Infinity;
+      let bestAt = 0;
+      for (let i = 0; i < loop.length && turn === null; i++) {
+        const [a, b] = [loop[i], loop[(i + 1) % loop.length]];
+        if (rank.has(a + ">" + b)) turn = false;
+        else if (rank.has(b + ">" + a)) turn = true;
+      }
+      if (turn === null) turn = fresh(loop);
+      if (turn) loop = loop.reverse();
+      loop.forEach((a, i) => {
+        const r = rank.get(a + ">" + loop[(i + 1) % loop.length]);
+        if (r !== undefined && r < best) {
+          best = r;
+          bestAt = i;
+        }
+      });
+      loops.push({ loop: [...loop.slice(bestAt), ...loop.slice(0, bestAt)], best });
+    }
+    loops.sort((x, y) => x.best - y.best);
+    return loops.map((x) => x.loop);
+  }
+
+  // Whether the loop left by taking a cell out of the middle of a mesh runs
+  // the way the cell's own vertices are listed (true) or the other way
+  // (false), given the loops the mesh already has. Called before the cell
+  // is removed.
+  //
+  // The faces are walked outward from the cell, side by side, carrying
+  // along whether each one lists its vertices the same way round the
+  // surface as the cell does (two faces that agree run along the side they
+  // share in opposite directions). The first triangle reached that has a
+  // boundary edge says which way the existing loops run relative to their
+  // triangles; the new loop must run that way relative to its own, which
+  // are the cell's neighbours across its sides.
+  //
+  // A mesh with no boundary at all gives true: there is nothing to agree
+  // with. On a mesh that is not orientable the answer depends on the walk,
+  // and no answer is right.
+  _holeRunsWithCell(polygonId) {
+    const facesOnEdge = new Map(); // "a_b" -> [{ face, forward }]
+    const note = (face, verts) => {
+      verts.forEach((a, i) => {
+        const b = verts[(i + 1) % verts.length];
+        const key = edgeKey(a, b);
+        if (!facesOnEdge.has(key)) facesOnEdge.set(key, []);
+        facesOnEdge.get(key).push({ face, forward: a < b });
+      });
+    };
+    for (const p of this.polygons.values()) note(p, p.verts);
+    for (const t of this.triangles.values()) note(t, t.verts);
+    const runs = new Map(); // "a>b" for every boundary edge as its loop runs it
+    for (const loop of this.boundaries) loop.forEach((a, i) => runs.set(a + ">" + loop[(i + 1) % loop.length], true));
+
+    const start = this.polygons.get(polygonId);
+    const agrees = new Map([[start, true]]); // face -> lists its vertices the cell's way round
+    const queue = [start];
+    while (queue.length) {
+      const face = queue.shift();
+      const same = agrees.get(face);
+      const n = face.verts.length;
+      for (let i = 0; i < n; i++) {
+        const [a, b] = [face.verts[i], face.verts[(i + 1) % n]];
+        const sharing = facesOnEdge.get(edgeKey(a, b));
+        if (sharing.length === 1) {
+          // a boundary edge of this triangle. Listed the cell's way round,
+          // the triangle runs a>b if `same`; the loop runs it one way or
+          // the other.
+          const loopWithTriangle = runs.has(a + ">" + b) === same;
+          // The cell's neighbour across a side runs that side against the
+          // cell, so a loop that runs with its triangles runs against the
+          // cell's listing.
+          return !loopWithTriangle;
+        }
+        const mine = sharing.find((x) => x.face === face);
+        const theirs = sharing.find((x) => x.face !== face);
+        if (agrees.has(theirs.face)) continue;
+        // two faces that agree run their shared side in opposite directions
+        agrees.set(theirs.face, mine.forward !== theirs.forward ? same : !same);
+        queue.push(theirs.face);
+      }
+    }
+    return true;
   }
 
   // ---- deletion -------------------------------------------------------------

@@ -123,11 +123,63 @@ the closing placement the app can build closed polyhedral weaves: triangle,
 three squares, triangle is the triangular prism, the smallest design that is
 a single strip (18 spans through 9 crossings, each crossed twice).
 
-Deletion is the exact structural inverse of whichever case placed a polygon,
-gated on the polygon still being a "leaf" (`childCount === 0` — nothing has
-been placed on any vertex it created since). On a closed mesh the only
-deletable cell is the closing one.
-More needs to be specified about deletion, since the code is not working at the moment.
+### Deleting a cell
+
+Delete mode shows a marker in every cell; a click removes that cell,
+whatever was built on it (`removePolygon(polygonId)`). Faces only go, none
+is changed:
+- the polygon goes;
+- a weave triangle goes with it if the cell was the only polygon it
+  touched (the triangles on the cell's free sides). A triangle that still
+  borders another cell stays, and its side that faced the cell is boundary;
+- a vertex left with no face goes.
+
+In strip terms: the spans only that cell needed are taken out, and no strip
+is cut anywhere else. Any cell can go: one in the middle leaves a hole with
+a loop of its own (a cell of the same size closes it again), and a piece
+may fall in two. Only the last cell of the design cannot be deleted.
+
+**A corner can be left as two triangles tip to tip**, one vertex on the
+boundary twice, with two strips still crossing there: exactly what
+`joinApexes` makes of two strip ends. It happens where the cell was placed
+by fusing two ends, where it sat on a join, and where its two neighbours
+round an empty site are all that is left at that corner (the middle of
+three cells in a bend: the outer two stay tied at the corner on the inside
+of the bend). Splitting such a corner into two free ends was tried and
+dropped: it leaves four strip ends lying exactly on each other, tails and
+all, and strips that collide jam there (measured with strip-to-strip
+contact switched on: 1.2 to 1.7% stretch that never relaxed, plates left
+cut through). There is no tool that takes such a
+corner apart; deleting one of the two cells whose triangles meet there
+does.
+
+**Boundary loops are traced afresh** after a removal
+(`_retraceBoundaries`): boundary edges are the triangle sides no polygon
+shares; at a vertex with four of them the pass the old loops made is kept
+and the other two edges make the new pass. **Loops have a direction that
+matters** (left and right of a nesting site, the ring order of a join),
+and all the loops of one piece must run the same way round the surface or
+a join between two of them comes out twisted. Nothing in the faces records
+that: neither triangles nor polygons list their vertices in a dependable
+order (measured on fresh builds and on saved documents; do not rely on
+winding). So a retraced loop takes its direction from the old loop
+wherever it keeps one of its edges, and the one loop that has none, the
+hole left by a cell from the middle, gets it by walking the faces outward
+from the cell to the nearest existing boundary (`_holeRunsWithCell`). The
+tests check this with `loopsAgree`.
+
+`removePolygon` drops the placement records of every cell: they describe a
+history the mesh no longer has.
+
+`deleteAt(vertex)` is the older deletion, still in `weaveGraph.js` with its
+tests but no longer used by the app: the exact structural inverse of
+whichever case placed a polygon, gated on the polygon still being a "leaf"
+(`childCount === 0`: nothing has been placed on any vertex it created
+since). It was all Delete mode had, while the mode highlighted every cell
+on the boundary: on a 99-cell document 61 cells were highlighted and 15
+could be deleted, in an order only the build history knew. For a leaf
+`removePolygon` gives the same mesh as `deleteAt`, except that `deleteAt`
+takes the two ends of a fuse apart again.
 
 ### Several boundaries
 
@@ -157,8 +209,9 @@ A design need not be in one piece. `addPiece(n)` adds another n-gon cell
 with its triangles and its own boundary loop, attached to nothing
 (`seedPolygon` is `reset` plus `addPiece`); `pieces()` maps every vertex to
 the number of the piece it is in. A loose piece is grown like the first
-(placement is per loop already), has no record, so it cannot be deleted
-(undo removes it), and becomes part of another piece when an end of one is
+(placement is per loop already), is deleted cell by cell like any other
+(its last cell too, as long as the design has another), and becomes part
+of another piece when an end of one is
 joined to an end of the other: `joinApexes` merges the two loops. In the
 app: "Add a loose hexagon" (and the other polygons) in the menu puts the
 piece beside the design as the camera sees it, facing the camera, and
@@ -189,8 +242,9 @@ pairing (`prev` to `next`) would be the half-twisted join.
   of fewer than 3 vertices.
 - Afterwards every loop through a joined vertex that has no apex, no
   repeated vertex and 3 to `MAX_AUTO_CLOSE` (8) vertices is closed with its
-  polygon (`polygonIds` in the result; recorded as `close`, so it can be
-  deleted and placed again). This is what makes a seam: join the ends
+  polygon (`polygonIds` in the result; recorded as `close`; deleting it
+  leaves the join joined and the ring open to be closed again). This is
+  what makes a seam: join the ends
   either side of a notch and the cell between them is closed; join two
   neighbouring pairs across a gap and the hexagon between them is closed,
   so each joined vertex ends up as an ordinary nesting vertex.

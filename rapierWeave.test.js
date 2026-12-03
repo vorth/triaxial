@@ -935,3 +935,86 @@ describe("joining a loose piece", () => {
     disposeWeave(w.weave);
   });
 });
+
+// ---- deleting cells -----------------------------------------------------------
+
+// Remove a cell and rebuild the strips and the world, as main.js does.
+function remove(g, w, polygonId) {
+  assert.ok(g.removePolygon(polygonId));
+  const model = buildStripModel(g, w.model);
+  const state = reconcileStripState(w.model, w.state, model, new Map(), params);
+  disposeWeave(w.weave);
+  return { model, state, weave: createWeave(model, state, rapierParams, params) };
+}
+
+describe("deleting cells", () => {
+  test("a cell from the middle, then two of those round it: nothing left jumps, stretches or flips", () => {
+    let { g, w } = patch([]);
+    const cells = [...g.polygons.keys()];
+    const where = () => new Map([...g.vertices.keys()].map((v) => [v, crossingPosition(w.model, w.state, v)]));
+    const check = (before, label) => {
+      let jump = 0;
+      for (const v of g.vertices.keys()) {
+        const p = crossingPosition(w.model, w.state, v);
+        const q = before.get(v);
+        jump = Math.max(jump, Math.hypot(p.x - q.x, p.y - q.y, p.z - q.z));
+      }
+      assert.ok(jump < 1e-3, `${label}: a crossing that is still there jumped ${jump}`);
+      run(w, 300);
+      const m = measure(w);
+      assert.ok(m.finite, label);
+      assert.ok(m.stretch < 0.005, `${label}: stretch ${m.stretch}`);
+      assert.equal(flippedCrossings(w), 0, label);
+      assert.ok(m.zMax - m.zMin < 0.6, `${label}: a flat patch stays flat (${m.zMin}..${m.zMax})`);
+    };
+
+    // the middle: no strip span goes, the hole is only a boundary now
+    let before = where();
+    const spans = w.model.spanIndex.size;
+    w = remove(g, w, cells[0]);
+    assert.equal(w.model.spanIndex.size, spans, "every span is still needed by a cell round the hole");
+    assert.equal(g.boundaries.length, 2);
+    check(before, "the middle");
+
+    // a petal: its three outer sides go, with their strip ends
+    before = where();
+    const corners = g.polygons.get(cells[1]).verts.slice();
+    w = remove(g, w, cells[1]);
+    assert.ok(w.model.spanIndex.size < spans);
+    check(before, "a petal");
+
+    // the next one round: the triangle between the two goes too
+    before = where();
+    const next = cells.slice(2).find((id) => g.polygons.get(id).verts.some((v) => corners.includes(v)));
+    assert.ok(next !== undefined, "a petal that shared a corner with the one removed");
+    w = remove(g, w, next);
+    assert.equal(g.boundaries.length, 1);
+    assert.equal(g.polygons.size, 4);
+    check(before, "the next petal");
+    disposeWeave(w.weave);
+  });
+
+  test("the middle of a row of three: the outer two stay where they were, still touching tip to tip", () => {
+    let { g, w } = row(3);
+    const [first, middle, last] = [...g.polygons.keys()];
+    const centre = (id) => cellCenter(w, g.polygons.get(id));
+    const before = [centre(first), centre(last)];
+    w = remove(g, w, middle);
+    // on the inside of the row's bend, a triangle of the first cell and
+    // one of the last met at a corner of the middle one. They still do,
+    // and two strips still cross there, so it is one piece yet
+    assert.equal(new Set(g.pieces().values()).size, 1);
+    assert.equal([...g.vertices.keys()].filter((v) => g.faceCount(v) === 2).length, 1);
+    assert.equal(g.boundaries.length, 1);
+    run(w, 300);
+    const after = [centre(first), centre(last)];
+    for (const i of [0, 1]) {
+      const d = Math.hypot(after[i].x - before[i].x, after[i].y - before[i].y, after[i].z - before[i].z);
+      assert.ok(d < 0.1, `cell ${i} drifted ${d}`);
+    }
+    const m = measure(w);
+    assert.ok(m.finite && m.stretch < 0.005, `stretch ${m.stretch}`);
+    assert.equal(flippedCrossings(w), 0);
+    disposeWeave(w.weave);
+  });
+});
