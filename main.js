@@ -3,8 +3,8 @@ import { TrackballControls } from "three/addons/controls/TrackballControls.js";
 import { WeaveGraph } from "./weaveGraph.js";
 import { DEFAULT_STRIP_PARAMS, buildStripModel, createRibbonLayout, writeRibbonMesh, crossingPosition } from "./strips.js";
 import { seedPlacementPositions } from "./seeding.js";
-import { reconcileStripState, punchStripState } from "./stripState.js";
-import { DEFAULT_RAPIER_PARAMS, initRapier, createWeave, setWeaveParams, stepWeave, disposeWeave } from "./rapierWeave.js";
+import { reconcileStripState, punchStripState, joinTies, joinGuides, bringPieces } from "./stripState.js";
+import { DEFAULT_RAPIER_PARAMS, initRapier, createWeave, setWeaveParams, stepWeave, disposeWeave, startPull, pullProgress, endPull } from "./rapierWeave.js";
 
 // ---------------------------------------------------------------------------
 // Scene setup
@@ -164,14 +164,15 @@ scene.add(ribbonMesh);
 // Replace the strip model and state after a topology edit. `seeded` gives
 // positions for vertices the current state can't locate (fresh vertices;
 // all of them when starting over). `sigma` overrides the inherited
-// over/under choice.
-function rebuildStrips(seeded, fromScratch = false, sigma) {
+// over/under choice. `formerIds` names the vertices merged into others by a
+// join, so their spans carry over (see reconcileStripState).
+function rebuildStrips(seeded, fromScratch = false, sigma, formerIds = null) {
   const previous = stripModel;
   stripModel = buildStripModel(graph, previous, stripParams.samplesPerEdge);
   if (sigma !== undefined) stripModel.sigma = sigma;
   stripState = fromScratch
     ? reconcileStripState(null, null, stripModel, seeded, stripParams)
-    : reconcileStripState(previous, stripState, stripModel, seeded, stripParams);
+    : reconcileStripState(previous, stripState, stripModel, seeded, stripParams, formerIds);
   if (weave) disposeWeave(weave);
   weave = createWeave(stripModel, stripState, solverParams, stripParams);
   rebuildRibbonBuffers();
@@ -208,6 +209,41 @@ function seed(n = 6) {
   stripModel = null;
   rebuildStrips(seedLayout(polyVerts, apexVerts), true);
 }
+
+// A loose piece: one more cell with its triangles, not attached to
+// anything, put down beside the design as the camera sees it and facing
+// the camera. It is grown like the rest and attached by joining strip
+// ends (join mode brings it to where its ends are paired, see startJoin).
+function addLoosePiece(n) {
+  // the design's middle and how far it reaches from there
+  const places = [];
+  for (const v of stripModel.crossings.keys()) {
+    const p = crossingPosition(stripModel, stripState, v);
+    if (p) places.push(new THREE.Vector3(p.x, p.y, p.z));
+  }
+  const middle = new THREE.Vector3();
+  for (const p of places) middle.addScaledVector(p, 1 / places.length);
+  const reach = Math.max(0, ...places.map((p) => p.distanceTo(middle)));
+  const right = new THREE.Vector3(1, 0, 0).applyQuaternion(camera.quaternion);
+  const up = new THREE.Vector3(0, 1, 0).applyQuaternion(camera.quaternion);
+
+  const { polyVerts, apexVerts } = graph.addPiece(n);
+  const flat = seedLayout(polyVerts, apexVerts);
+  const size = Math.max(...[...flat.values()].map((p) => Math.hypot(p.x, p.y)));
+  const centre = middle.clone().addScaledVector(right, reach + size + 1);
+  const seeded = new Map();
+  for (const [v, p] of flat) {
+    const at = centre.clone().addScaledVector(right, p.x).addScaledVector(up, p.y);
+    seeded.set(v, { x: at.x, y: at.y, z: at.z });
+  }
+  rebuildStrips(seeded);
+  rebuildTargets();
+  // step back, if need be, far enough to see the new piece beside the rest
+  const fits = (reach + 2 * size + 2) / Math.tan(((Math.min(camera.fov, camera.fov * camera.aspect) / 2) * Math.PI) / 180);
+  const away = camera.position.clone().sub(controls.target);
+  if (away.length() < fits) camera.position.copy(controls.target).addScaledVector(away.normalize(), fits);
+  return true;
+}
 seed();
 
 // ---------------------------------------------------------------------------
@@ -236,6 +272,8 @@ function snapshot() {
 function restore(doc, fromScratch = false, exactPose = false) {
   if (doc?.version !== 1 || !doc.graph || !doc.positions) throw new Error("not a weave graph document");
   resizeNote = "";
+  joining = null; // a pull in progress dies with the world it was pulling
+  joinNote = "";
   const positions = new Map(Object.entries(doc.positions).map(([v, [x, y, z]]) => [Number(v), { x, y, z }]));
   graph.loadJSON(doc.graph);
   const scratch = fromScratch || exactPose || !stripModel || stripModel.sigma !== doc.sigma;
@@ -251,7 +289,12 @@ function restore(doc, fromScratch = false, exactPose = false) {
 function applyEdit(label, change, exactPose = false) {
   const before = snapshot();
   if (!change()) return;
-  const after = snapshot();
+  recordEdit(label, before, snapshot(), exactPose);
+}
+
+// Push an edit that has already happened, given the documents before and
+// after it.
+function recordEdit(label, before, after, exactPose = false) {
   let applied = true;
   app.edit({
     label,
@@ -277,6 +320,11 @@ const deleteTargetMaterial = new THREE.MeshStandardMaterial({ color: 0xff5c5c, e
 const punchTargetMaterial = new THREE.MeshStandardMaterial({ color: 0x5cc8ff, emissive: 0x1a4a6b, roughness: 0.4 });
 const growTargetMaterial = new THREE.MeshStandardMaterial({ color: 0x6fdc8c, emissive: 0x1a5a2c, roughness: 0.4 });
 const shrinkTargetMaterial = new THREE.MeshStandardMaterial({ color: 0xffa94d, emissive: 0x6b3d0f, roughness: 0.4 });
+const joinTargetMaterial = new THREE.MeshStandardMaterial({ color: 0xb9a3ff, emissive: 0x3a2a7a, roughness: 0.4 });
+// one colour per chosen pair of strip ends, cycling
+const JOIN_PAIR_COLORS = [0xffd24c, 0x5cc8ff, 0xff7ab8, 0x6fdc8c, 0xffa94d, 0xffffff];
+const JOIN_PAIR_COLOR_NAMES = ["yellow", "blue", "pink", "green", "orange", "white"];
+const pairName = (i) => JOIN_PAIR_COLOR_NAMES[i % JOIN_PAIR_COLOR_NAMES.length];
 
 const dirLight = new THREE.DirectionalLight(0xffffff, 0.6);
 dirLight.position.set(2, 3, 4);
@@ -293,8 +341,32 @@ function rebuildTargets() {
   for (const mesh of targetMeshes.values()) targetsGroup.remove(mesh);
   targetMeshes.clear();
 
+  // pairs chosen for joining survive only while both ends are still ends
+  const ends = new Set(graph.apexVertices());
+  joinPairs = joinPairs.filter(([u, w]) => ends.has(u) && ends.has(w));
+  if (joinPick !== null && !ends.has(joinPick)) joinPick = null;
+  rebuildJoinLines();
+
   const cellMode = CELL_MODES[currentMode.type];
-  if (cellMode) {
+  if (currentMode.type === "join") {
+    for (const v of ends) {
+      const pair = joinPairs.findIndex((p) => p.includes(v));
+      const mat = joinTargetMaterial.clone();
+      if (pair !== -1) {
+        mat.color.setHex(JOIN_PAIR_COLORS[pair % JOIN_PAIR_COLORS.length]);
+        mat.emissive.setHex(JOIN_PAIR_COLORS[pair % JOIN_PAIR_COLORS.length]);
+        mat.emissiveIntensity = 0.35;
+      } else if (v === joinPick) {
+        mat.color.setHex(0xffffff);
+        mat.emissive.setHex(0xffffff);
+        mat.emissiveIntensity = 0.6;
+      }
+      const mesh = new THREE.Mesh(targetGeometry, mat);
+      mesh.userData.vertexId = v;
+      targetsGroup.add(mesh);
+      targetMeshes.set(v, mesh);
+    }
+  } else if (cellMode) {
     for (const id of cellMode.cells()) {
       const mesh = new THREE.Mesh(targetGeometry, cellMode.material.clone());
       mesh.userData.cellId = id;
@@ -325,6 +397,182 @@ function updateRenderGeometry() {
     const p = mesh.userData.cellId !== undefined ? cellCenter(mesh.userData.cellId) : crossingPosition(stripModel, stripState, v);
     if (p) mesh.position.set(p.x, p.y, p.z);
   }
+
+  joinLines.children.forEach((line, i) => {
+    const pair = joinPairs[i];
+    const a = pair && crossingPosition(stripModel, stripState, pair[0]);
+    const b = pair && crossingPosition(stripModel, stripState, pair[1]);
+    if (!a || !b) return;
+    line.geometry.attributes.position.array.set([a.x, a.y, a.z, b.x, b.y, b.z]);
+    line.geometry.attributes.position.needsUpdate = true;
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Joining strip ends. In join mode every strip end (apex) has a marker; two
+// clicks make a pair, shown in one colour with a line between them. "Join
+// now" draws all the pairs together at once while the rest of the weave
+// relaxes around them (rapierWeave.js startPull), and when every pair has
+// met, makes each one crossing (WeaveGraph.joinApexes). If some pair can't
+// be brought together, nothing is changed.
+// ---------------------------------------------------------------------------
+
+let joinPairs = []; // [[u, w], ...] chosen and not yet joined
+let joinPick = null; // first end of a pair being chosen
+let joining = null; // the pull in progress: { pairs, before, waited }
+let joinNote = ""; // how the last join went, for the hint and the status line
+let joinWarned = ""; // the pairs the user has been warned about and may join anyway
+
+const joinLines = new THREE.Group();
+scene.add(joinLines);
+
+function rebuildJoinLines() {
+  for (const line of [...joinLines.children]) {
+    line.geometry.dispose();
+    joinLines.remove(line);
+  }
+  if (currentMode.type !== "join" && !joining) return;
+  joinPairs.forEach((_, i) => {
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute("position", new THREE.BufferAttribute(new Float32Array(6), 3));
+    const line = new THREE.Line(geo, new THREE.LineBasicMaterial({ color: JOIN_PAIR_COLORS[i % JOIN_PAIR_COLORS.length] }));
+    line.frustumCulled = false;
+    joinLines.add(line);
+  });
+}
+
+function handleJoinClick(v) {
+  joinNote = "";
+  joinWarned = "";
+  const pair = joinPairs.findIndex((p) => p.includes(v));
+  if (pair !== -1) joinPairs.splice(pair, 1); // click a paired end again to unpair it
+  else if (joinPick === null) joinPick = v;
+  else if (joinPick === v) joinPick = null;
+  else {
+    joinPairs.push([joinPick, v]);
+    joinPick = null;
+  }
+  rebuildTargets();
+}
+
+// How close the ties must get before the ends count as met, and how long to
+// keep waiting once the ropes are fully drawn in.
+const JOIN_TIE_REACH = 0.25; // ties at the crossing and this far either side (under the 0.3 a strip runs past its end)
+const JOIN_TOLERANCE_THICKNESSES = 2.5;
+const JOIN_PATIENCE_FRAMES = 240;
+const JOIN_GIVE_UP_FRAMES = 90 * 60; // a minute and a half
+
+function startJoin() {
+  if (joining || currentMode.type !== "join" || joinPairs.length === 0) return;
+  const check = graph.joinApexes(joinPairs, true);
+  if (check.error) {
+    joinNote = check.error;
+    rebuildTargets();
+    return;
+  }
+  const pairs = joinPairs.map((p) => p.slice());
+  // Pairs that cross are nearly always a seam matched up the wrong way
+  // round, and joining them drags the weave through itself. Say so once;
+  // a second Join now goes ahead.
+  const crossed = graph.crossedPairs(pairs);
+  const asked = JSON.stringify(pairs);
+  if (crossed.length && joinWarned !== asked) {
+    joinWarned = asked;
+    const [i, j] = crossed[0];
+    joinNote = `The ${pairName(i)} and ${pairName(j)} pairs cross each other: joined like that, the weave has to pass through itself. If they are meant to close a seam, swap two of their ends. Or Join now again to join them as they are.`;
+    rebuildTargets();
+    return;
+  }
+  joinWarned = "";
+  const before = snapshot(); // as it was, for undo and for giving up
+  // An end on a loose piece: the piece is picked up and put where its
+  // ends meet the ends they are paired with, before anything is pulled.
+  // The move is of nodes, like a punch, so only the world is rebuilt.
+  if (bringPieces(graph, stripModel, stripState, pairs).length) {
+    disposeWeave(weave);
+    weave = createWeave(stripModel, stripState, solverParams, stripParams);
+    geometryDirty = true;
+  }
+  const ties = joinTies(graph, stripModel, stripState, pairs, JOIN_TIE_REACH);
+  startPull(weave, ties, stripParams.thickness, joinGuides(graph, stripModel, stripState, pairs));
+  joining = { pairs, before, waited: 0, steps: 0 };
+  joinNote = "";
+  rebuildTargets();
+  unsettle();
+}
+
+// Called every frame while a pull runs.
+function advanceJoin() {
+  const progress = pullProgress(weave);
+  if (!progress) {
+    // the world was rebuilt under the pull (a new document, a flip, a strip-size change)
+    joining = null;
+    joinNote = "The join was interrupted. Nothing was joined.";
+    rebuildTargets();
+    return;
+  }
+  const tolerance = JOIN_TOLERANCE_THICKNESSES * stripParams.thickness;
+  // a pull paces itself and can slow to a crawl; one that has not arrived
+  // in JOIN_GIVE_UP_FRAMES is not going to
+  if (++joining.steps > JOIN_GIVE_UP_FRAMES) {
+    cancelJoin("The weave could not be brought together without folding it sharply, so the join was given up. Nothing was changed. Ends that are nearer each other, or that face each other, join more easily.");
+    return;
+  }
+  if (!progress.arrived) {
+    showStatus(`Joining ${countOf(joining.pairs.length, "pair")}: ${Math.round((100 * progress.frame) / progress.frames)}% (Esc to cancel)`);
+    return;
+  }
+  showStatus(`Joining ${countOf(joining.pairs.length, "pair")}: settling`);
+  if (progress.maxGap <= tolerance) {
+    finishJoin();
+  } else if (++joining.waited > JOIN_PATIENCE_FRAMES) {
+    const worst = [...progress.gapByPair].sort((a, b) => b[1] - a[1])[0];
+    cancelJoin(`The ${pairName(worst[0])} pair could not be brought together (still ${worst[1].toFixed(2)} apart): the strips do not reach. Nothing was changed.`);
+  }
+}
+
+function finishJoin() {
+  const { pairs, before } = joining;
+  endPull(weave, solverParams);
+  joining = null;
+  const result = graph.joinApexes(pairs);
+  if (result.error) {
+    // can't happen after the check in startJoin, but leave the design whole
+    restore(before, false, true);
+    joinNote = result.error;
+    rebuildTargets();
+    return;
+  }
+  const formerIds = new Map();
+  for (const { kept, removed } of result.welds) formerIds.set(kept, [...(formerIds.get(kept) || []), removed]);
+  joinPairs = [];
+  rebuildStrips(new Map(), false, undefined, formerIds);
+  const cells = result.polygonIds.length;
+  joinNote = `Joined ${countOf(pairs.length, "pair")}` + (cells ? `, closing ${countOf(cells, "cell")} between them.` : ".");
+  rebuildTargets();
+  recordEdit(`Join ${countOf(pairs.length, "pair")} of strip ends`, before, snapshot(), true);
+}
+
+// Give up on a pull and put the weave back as it was.
+function cancelJoin(note) {
+  if (!joining) return;
+  const { before } = joining;
+  endPull(weave, solverParams);
+  joining = null;
+  restore(before, false, true);
+  joinNote = note;
+  rebuildTargets();
+}
+
+const countOf = (n, noun) => `${n} ${noun}${n === 1 ? "" : "s"}`;
+
+// A line of text over the canvas for what the info panel's hint can't show
+// while it is closed: what join mode is waiting for, and how a join went.
+const statusLine = document.getElementById("status-line");
+function showStatus(text) {
+  if (!statusLine) return;
+  statusLine.textContent = text;
+  statusLine.hidden = !text;
 }
 
 // Only a hexagon lies flat in the weave; every other cell makes it curl one
@@ -407,21 +655,50 @@ function updateHint() {
       `Click the marker in a cell to make its sides ${percent}% ${grow ? "longer" : "shorter"}; click again for more. ` +
       `Sizes run from ${MIN_CELL_SIZE * 100}% to ${MAX_CELL_SIZE * 100}% of the standard cell.` +
       (resizeNote ? " " + resizeNote : "");
-  } else if (graph.boundary.length === 0) {
+  } else if (currentMode.type === "join") {
+    hint.textContent = joinHint();
+  } else if (graph.isClosed()) {
     hint.textContent = "The mesh is closed. Undo, or delete the last cell, to keep editing.";
-  } else if (graph.closingSize()) {
-    hint.textContent = `One face is left. Click any highlighted vertex to close the mesh with ${aPolygon(graph.closingSize())}.`;
-  } else if (graph.apexCount() === 1) {
-    hint.textContent = "Nothing more can be placed: one strip end is left on the boundary, and it has nothing to meet. Undo to try another way.";
+  } else if (graph.concaveVertices().length === 0 && graph.closingSize()) {
+    hint.textContent =
+      graph.boundaries.length === 1
+        ? `One face is left. Click any highlighted vertex to close the mesh with ${aPolygon(graph.closingSize())}.`
+        : "Click a highlighted vertex to close the ring it is on with its polygon.";
+  } else if (graph.placementTargets().length === 0) {
+    hint.textContent =
+      graph.apexCount() >= 2
+        ? "No cell can be placed, but the strip ends that are left can be joined to each other (Join). Or undo to try another way."
+        : "Nothing more can be placed: a single strip end is left on the boundary, and it has nothing to meet. Undo to try another way.";
   } else {
-    hint.textContent = `Click a highlighted vertex to place ${aPolygon(currentMode.n)}.`;
+    hint.textContent =
+      `Click a highlighted vertex to place ${aPolygon(currentMode.n)}.` +
+      (graph.closingSize() ? " A ring with no strip ends left closes with its own polygon, whatever is selected." : "");
   }
+  showStatus(currentMode.type === "join" && !joining ? joinHint() : "");
+  if (joinGo) joinGo.hidden = !(currentMode.type === "join" && joinPairs.length > 0 && !joining);
+}
+
+function joinHint() {
+  if (joining) return `Joining ${countOf(joining.pairs.length, "pair")}...`;
+  if (joinWarned) return joinNote;
+  const chosen = joinPairs.length ? `${countOf(joinPairs.length, "pair")} chosen. ` : "";
+  const next =
+    joinPick !== null
+      ? "Now click the end to join it to."
+      : joinPairs.length
+        ? "Click two more ends for another pair, a paired end to drop its pair, or Join now (Enter) to pull them all together."
+        : graph.apexVertices().length < 2
+          ? "There are no two strip ends to join."
+          : "Click two strip ends to pair them.";
+  return (joinNote ? joinNote + " " : "") + chosen + next;
 }
 
 // The tool buttons, by mode. A button can be missing when the browser has
 // kept an older copy of the page; the rest must still work then.
 const toolButtons = new Map();
-for (const type of ["grow", "shrink", "punch", "delete"]) {
+const joinGo = document.getElementById("join-go");
+if (joinGo) joinGo.addEventListener("click", startJoin);
+for (const type of ["join", "grow", "shrink", "punch", "delete"]) {
   const btn = document.getElementById(type + "-mode");
   if (!btn) continue;
   toolButtons.set(type, btn);
@@ -429,8 +706,12 @@ for (const type of ["grow", "shrink", "punch", "delete"]) {
 }
 
 function setMode(mode) {
+  if (joining) return; // not while a pull is running
   currentMode = mode;
   resizeNote = "";
+  joinNote = "";
+  joinWarned = "";
+  joinPick = null;
   for (const [type, btn] of toolButtons) btn.classList.toggle("active", mode.type === type);
   for (const btn of polygonGroup.querySelectorAll(".mode-btn")) {
     btn.classList.toggle("active", mode.type === "place" && parseInt(btn.dataset.n, 10) === mode.n);
@@ -472,6 +753,7 @@ function onPointerUp(e) {
   const dy = e.clientY - pointerDownPos.y;
   pointerDownPos = null;
   if (Math.hypot(dx, dy) > 6) return; // was a drag (trackball gesture), not a tap
+  if (joining) return; // no edits while a pull is running
 
   const rect = renderer.domElement.getBoundingClientRect();
   pointer.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
@@ -483,7 +765,8 @@ function onPointerUp(e) {
   if (hits.length === 0) return;
 
   const { vertexId, cellId } = hits[0].object.userData;
-  if (cellId === undefined) handleTargetClick(vertexId);
+  if (currentMode.type === "join") handleJoinClick(vertexId);
+  else if (cellId === undefined) handleTargetClick(vertexId);
   else if (currentMode.type === "punch") applyEdit("Punch", () => punchAt(cellId), true);
   else if (currentMode.type === "grow") applyEdit("Grow cell", () => resizeCell(cellId, RESIZE_STEP));
   else if (currentMode.type === "shrink") applyEdit("Shrink cell", () => resizeCell(cellId, 1 / RESIZE_STEP));
@@ -519,8 +802,8 @@ function punchAt(polygonId) {
 
 function handleTargetClick(vertexId) {
   if (currentMode.type === "place") {
-    // the last face of a mesh has only one possible size, whatever is selected
-    const n = graph.closingSize() || currentMode.n;
+    // a ring with no strip end left has only one possible polygon, whatever is selected
+    const n = graph.closingSize(vertexId) || currentMode.n;
     applyEdit(`Place ${polygonName(n)}`, () => placeAt(vertexId, n));
   } else if (currentMode.type === "delete") {
     applyEdit("Delete cell", () => deleteAt(vertexId));
@@ -559,6 +842,19 @@ function deleteAt(vertexId) {
 
 renderer.domElement.addEventListener("pointerdown", onPointerDown);
 renderer.domElement.addEventListener("pointerup", onPointerUp);
+window.addEventListener("keydown", (e) => {
+  if (currentMode.type !== "join" || e.target.closest?.("input, textarea, select")) return;
+  if (e.key === "Enter") startJoin();
+  else if (e.key === "Escape") {
+    if (joining) cancelJoin("Join cancelled. Nothing was changed.");
+    else {
+      joinPairs = [];
+      joinPick = null;
+      joinNote = "";
+      rebuildTargets();
+    }
+  }
+});
 
 // ---------------------------------------------------------------------------
 // Tuning panel: solver parameters and strip geometry
@@ -633,6 +929,7 @@ app.setMenu([
   { id: "flip", label: "Flip over/under" },
   { id: "reset-view", label: "Reset view" },
   ...START_POLYGONS.map((n, i) => ({ id: `start-${n}`, label: `Start over with ${aPolygon(n)}`, separatorBefore: i === 0 })),
+  ...START_POLYGONS.map((n, i) => ({ id: `piece-${n}`, label: `Add a loose ${polygonName(n)}`, separatorBefore: i === 0 })),
 ]);
 
 app.addEventListener("menu-select", (event) => {
@@ -641,6 +938,9 @@ app.addEventListener("menu-select", (event) => {
     applyEdit("Flip over/under", flipWeave);
   } else if (id === "reset-view") {
     controls.reset();
+  } else if (id.startsWith("piece-")) {
+    const n = Number(id.slice("piece-".length));
+    if (!joining) applyEdit(`Add a loose ${polygonName(n)}`, () => addLoosePiece(n));
   } else if (id.startsWith("start-")) {
     const n = Number(id.slice("start-".length));
     applyEdit(`Start over with ${aPolygon(n)}`, () => {
@@ -692,6 +992,7 @@ function frame() {
     quietFrames = moved < 10 ** solverParams.settleLog10 ? quietFrames + 1 : 0;
     settled = quietFrames >= SETTLE_FRAMES;
     geometryDirty = true;
+    if (joining) advanceJoin();
   }
   physicsStatus.textContent = settled ? "Physics: paused (settled)." : "Physics: running.";
 

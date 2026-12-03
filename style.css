@@ -77,10 +77,43 @@ html, body {
 .mode-btn.shrink-btn.active {
   background: #d9822b;
 }
+.mode-btn.join-btn.active {
+  background: #7a5cf0;
+}
+.mode-btn.join-go {
+  background: #ffd24c;
+  color: #1c1d21;
+  font-weight: 600;
+}
+.mode-btn.join-go:hover {
+  background: #ffe07a;
+  color: #1c1d21;
+}
+.mode-btn[hidden], #status-line[hidden] { display: none; }
 .mode-btn .n {
   opacity: 0.65;
   font-size: 10px;
   margin-left: 3px;
+}
+
+/* what join mode is waiting for, and how a join went */
+#status-line {
+  position: absolute;
+  left: 16px;
+  right: 16px;
+  bottom: 16px;
+  z-index: 10;
+  inline-size: fit-content;
+  max-inline-size: calc(100% - 32px);
+  margin-inline: auto;
+  padding: 8px 14px;
+  border-radius: 10px;
+  background: rgba(24, 26, 32, 0.78);
+  backdrop-filter: blur(8px);
+  border: 1px solid rgba(255,255,255,0.08);
+  color: #e6e8ec;
+  font-size: 13px;
+  pointer-events: none;
 }
 
 .panel-content { margin: 0; }

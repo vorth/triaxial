@@ -39,6 +39,7 @@
 // possible, so a strip the edit didn't touch comes back bit-for-bit.
 
 import { DEFAULT_STRIP_PARAMS, createStripState, deriveStripState, crossingPosition, stripPointAt } from "./strips.js";
+import { quatFromFrame, quatConj, quatMul } from "./quat.js";
 
 const GRID_EPS = 1e-6;
 
@@ -50,6 +51,13 @@ function passSlot(model, v, stripId, index) {
 
 const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
 const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+const scale = (a, k) => [a[0] * k, a[1] * k, a[2] * k];
+// unit vector, or null for a vector with no direction
+const unit = (a) => {
+  const len = Math.hypot(a[0], a[1], a[2]);
+  return len > 1e-9 ? [a[0] / len, a[1] / len, a[2] / len] : null;
+};
 function normalize(a, fallback = [0, 0, 1]) {
   const len = Math.hypot(a[0], a[1], a[2]);
   return len > 1e-12 ? [a[0] / len, a[1] / len, a[2] / len] : fallback.slice();
@@ -67,7 +75,7 @@ function materialBeyond(state, stripId, s, dir) {
 
 // Plan one new strip: its pieces (one per span, each mapping new material
 // coordinates onto a source strip), crossing coordinates, tails and grid.
-function planStrip(strip, oldModel, oldState, newModel, derived, params) {
+function planStrip(strip, oldModel, oldState, newModel, derived, params, formerIds) {
   const { verts, closed, id } = strip;
   const n = verts.length;
   const spanCount = closed ? n : n - 1;
@@ -76,18 +84,35 @@ function planStrip(strip, oldModel, oldState, newModel, derived, params) {
   for (let j = 0; j < spanCount; j++) {
     const a = verts[j];
     const b = verts[(j + 1) % n];
-    const old = oldModel ? oldModel.spanIndex.get(strip.edgeKeys[j]) : null;
+    // The span as the old model knows it. An end that is a joined vertex may
+    // be there under the id that was merged away (formerIds), so try those.
+    let old = oldModel ? oldModel.spanIndex.get(strip.edgeKeys[j]) : null;
+    let oa = a;
+    let ob = b;
+    if (!old && oldModel && formerIds) {
+      search: for (const x of [a, ...(formerIds.get(a) || [])]) {
+        for (const y of [b, ...(formerIds.get(b) || [])]) {
+          const found = oldModel.spanIndex.get(x < y ? x + "_" + y : y + "_" + x);
+          if (found) {
+            old = found;
+            oa = x;
+            ob = y;
+            break search;
+          }
+        }
+      }
+    }
     // material this span should have: one edge length, times the size of
     // the cell it borders
     const want = params.edgeLength * (newModel.spanSize.get(strip.edgeKeys[j]) ?? 1);
     if (old) {
       const os = oldModel.strips[old.strip];
       const on = os.verts.length;
-      const forward = os.verts[old.index] === a;
+      const forward = os.verts[old.index] === oa;
       const ia = forward ? old.index : (old.index + 1) % on;
       const ib = forward ? (old.index + 1) % on : old.index;
-      const sa = oldState.passS[passSlot(oldModel, a, old.strip, ia)];
-      let sb = oldState.passS[passSlot(oldModel, b, old.strip, ib)];
+      const sa = oldState.passS[passSlot(oldModel, oa, old.strip, ia)];
+      let sb = oldState.passS[passSlot(oldModel, ob, old.strip, ib)];
       const len = oldState.strips[old.strip].length;
       if (forward && sb < sa) sb += len; // across a closed strip's seam
       if (!forward && sb > sa) sb -= len;
@@ -204,7 +229,11 @@ function widthAt(source, stripId, s) {
 //   seeded: Map<vertexId, {x,y,z}> positions for vertices the old state
 //     can't locate (fresh vertices of a placement; every vertex when
 //     building from scratch)
-export function reconcileStripState(oldModel, oldState, newModel, seeded, params = DEFAULT_STRIP_PARAMS) {
+//   formerIds: Map<vertexId, [vertexId...]> for vertices that have absorbed
+//     others since the old model (strip ends joined by
+//     WeaveGraph.joinApexes): the ids that were merged into each, so the
+//     spans that ended at those are carried over too
+export function reconcileStripState(oldModel, oldState, newModel, seeded, params = DEFAULT_STRIP_PARAMS, formerIds = null) {
   // Positions of every crossing of the new model, for generating new spans.
   const positions = new Map();
   for (const v of newModel.crossings.keys()) {
@@ -213,7 +242,7 @@ export function reconcileStripState(oldModel, oldState, newModel, seeded, params
   }
   const derived = deriveStripState(newModel, positions, params, createStripState(newModel));
 
-  const plans = newModel.strips.map((s) => planStrip(s, oldModel, oldState, newModel, derived, params));
+  const plans = newModel.strips.map((s) => planStrip(s, oldModel, oldState, newModel, derived, params, formerIds));
   const total = plans.reduce((t, p) => t + p.nodeCount, 0);
   const state = {
     strips: [],
@@ -323,6 +352,415 @@ function contactSigns(model, derived) {
     signs[c.index] = dot([A.p[0] - B.p[0], A.p[1] - B.p[1], A.p[2] - B.p[2]], n) < 0 ? -1 : 1;
   }
   return signs;
+}
+
+// The ties that pull pairs of strip ends together before they are joined
+// (WeaveGraph.joinApexes; the pull itself is rapierWeave.js startPull).
+// At an apex two strips end, each running a little past the crossing. When
+// apexes u and w are joined, the strip that reaches u from its neighbour
+// `prev` carries on as the one that reaches w from w's `prev`, and the same
+// for the two `next` strips. So each such pair of strips has to come to lie
+// on one line, end over end: the crossing points together, and the tail of
+// each on the last stretch of the other. Three ties per pair of strips say
+// that: material points at the crossing and `reach` either side of it.
+// Returns [{ pair, a: { strip, s }, b: { strip, s } }], `pair` being the
+// index into `pairs`.
+export function joinTies(graph, model, state, pairs, reach) {
+  const ties = [];
+  pairs.forEach(([u, w], pair) => {
+    const nu = graph.apexNeighbors(u);
+    const nw = graph.apexNeighbors(w);
+    if (!nu || !nw) return;
+    for (const side of ["prev", "next"]) {
+      const a = stripEndAt(model, state, u, nu[side]);
+      const b = stripEndAt(model, state, w, nw[side]);
+      if (!a || !b) continue;
+      for (const t of [-reach, 0, reach]) {
+        ties.push({ pair, a: { strip: a.strip, s: a.s + a.out * t }, b: { strip: b.strip, s: b.s - b.out * t } });
+      }
+    }
+  });
+  return ties;
+}
+
+// The strip that ends at apex `v` coming from its neighbour `from`: its id,
+// the crossing's material coordinate, and which way is outward (the tail).
+function stripEndAt(model, state, v, from) {
+  const crossing = model.crossings.get(v);
+  if (!crossing) return null;
+  for (let k = 0; k < crossing.passes.length; k++) {
+    const pass = crossing.passes[k];
+    const verts = model.strips[pass.strip].verts;
+    const atStart = pass.index === 0;
+    if (verts[atStart ? 1 : pass.index - 1] !== from) continue;
+    return { strip: pass.strip, s: state.passS[2 * crossing.index + k], out: atStart ? -1 : 1 };
+  }
+  return null;
+}
+
+// How the two ends of each pair have to turn on their way to each other.
+//
+// Ties alone do not say. Pulled straight together, the two ends of a flat
+// row meet just as happily with the row folded into a figure of eight, or
+// with a full twist in it, as rolled into a ring: all three bring the ends
+// tip to tip. What tells them apart is how far the weave turns along the
+// way from one end to the other. Walk from the tip of u into the weave and
+// on to come out through the tip of w, carrying a frame (heading, surface
+// normal). Once the ends are joined that walk is a closed loop around
+// whatever the join encloses - a cell, or the whole ring - and the frame
+// comes back having made exactly one full turn. Today it has made `theta`
+// of that turn about some axis: nothing for a flat row; half or more for
+// two ends either side of a notch. The pull has to make the rest.
+//
+// Rotations that differ by a full turn are the same rotation, so `theta`
+// has to be followed along the walk, step by step, as a quaternion: every
+// step turns by less than half a turn, so its sign is known.
+//
+// There are two ways to make the rest, and the weave can only do one of
+// each kind:
+// - Swing shut. When most of the turn is made already (GUIDE_SWING_FROM or
+//   more), the ends just carry on about the same axis. That is two ends
+//   either side of a notch closing on the cell between them, or a sheet
+//   already rolled most of the way.
+// - Roll. Otherwise the weave rolls up, as a flat sheet does: about the
+//   axis that lies in the surface, across the line from u to w. Only the
+//   part of today's turn that is about that axis counts as made; the rest
+//   of it (ends that do not quite face each other in the surface) is left
+//   to the ties, because a weave cannot turn in its own plane and a guide
+//   that insisted would tear at it. Which way round is free, so whatever
+//   lean there already is decides, for all rolling pairs together: pairs
+//   along one seam rolling opposite ways would wring the sheet. And they
+//   must roll about one axis, so axes within GUIDE_SAME_AXIS of each other
+//   are replaced by their mean (each pair's own is good to a degree or so,
+//   and a degree is half an edge length at the far end of a long sheet).
+//   A positive turn about the roll axis always curls the ends toward the
+//   same side of the surface, whichever end of a pair was named first.
+//
+// Returns one guide per pair that has one:
+// { pair, a: { strip, s }, b: { strip, s }, theta, turn, stations }.
+// `a` and `b` are the ends of one of the two pairs of strips, at the
+// crossing. `turn` is a rotation vector in world space (axis times angle):
+// seen from the end at u, what the end at w still has to turn by. `theta`
+// is how much of a whole turn about that axis is made already. A roll that
+// starts nearly flat (under GUIDE_FLAT_BELOW made) also has `stations`:
+// crossings on the way from u to w, as { strip, s }, to be carried along,
+// since rolling a flat sheet says where all of it goes.
+const GUIDE_SWING_FROM = (150 * Math.PI) / 180;
+const GUIDE_FLAT_BELOW = 0.5; // radians
+const GUIDE_LEAN_DEADBAND = 0.1; // radians a pair, on average
+const GUIDE_STATION_EVERY = 3; // crossings along the way
+const GUIDE_SAME_AXIS = Math.cos((45 * Math.PI) / 180);
+const GUIDE_SWING_WAY = 8; // crossings on the way, at most, for two ends to count as either side of a notch
+const GUIDE_FLAT_LEAN = Math.cos((30 * Math.PI) / 180);
+const GUIDE_FLAT_RISE = 0.15;
+
+
+export function joinGuides(graph, model, state, pairs) {
+  const P = (v) => {
+    const p = crossingPosition(model, state, v);
+    return [p.x, p.y, p.z];
+  };
+  const edgeKey = (a, b) => (a < b ? a + "_" + b : b + "_" + a);
+  const neighbours = new Map();
+  for (const [a, b] of graph.edges()) {
+    if (!neighbours.has(a)) neighbours.set(a, []);
+    if (!neighbours.has(b)) neighbours.set(b, []);
+    neighbours.get(a).push(b);
+    neighbours.get(b).push(a);
+  }
+  // every edge borders exactly one weave triangle
+  const triangleOf = new Map();
+  for (const t of graph.triangles.values()) {
+    for (let i = 0; i < 3; i++) triangleOf.set(edgeKey(t.verts[i], t.verts[(i + 1) % 3]), t.verts);
+  }
+  const shortestPath = (from, to) => {
+    const before = new Map([[from, null]]);
+    let frontier = [from];
+    while (frontier.length && !before.has(to)) {
+      const next = [];
+      for (const v of frontier) {
+        for (const x of neighbours.get(v) || []) {
+          if (before.has(x)) continue;
+          before.set(x, v);
+          next.push(x);
+        }
+      }
+      frontier = next;
+    }
+    if (!before.has(to)) return null;
+    const path = [];
+    for (let v = to; v !== null; v = before.get(v)) path.unshift(v);
+    return path;
+  };
+  // frame with heading t (made square to the normal n) as a rotation
+  const frame = (t, n) => {
+    const heading = unit(sub(t, scale(n, dot(t, n))));
+    return heading && quatFromFrame(heading, cross(n, heading), n);
+  };
+  const mid = (a, b) => [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2, (a[2] + b[2]) / 2];
+
+  const guides = [];
+  const rolling = [];
+
+  pairs.forEach(([u, w], pair) => {
+    const nu = graph.apexNeighbors(u);
+    const nw = graph.apexNeighbors(w);
+    if (!nu || !nw) return;
+    const a = stripEndAt(model, state, u, nu.prev);
+    const b = stripEndAt(model, state, w, nw.prev);
+    const path = shortestPath(u, w);
+    if (!a || !b || !path || path.length < 2) return;
+
+    const [pu, pw] = [P(u), P(w)];
+    const [uPrev, uNext, wPrev, wNext] = [P(nu.prev), P(nu.next), P(nw.prev), P(nw.next)];
+    // the two apex triangles' normals, as the boundary runs: once joined, these agree
+    const normalU = unit(cross(sub(uPrev, pu), sub(uNext, pu)));
+    const normalW = unit(cross(sub(wPrev, pw), sub(wNext, pw)));
+    if (!normalU || !normalW) return;
+    const first = frame(sub(mid(uPrev, uNext), pu), normalU); // from the tip of u into the weave
+    const last = frame(sub(pw, mid(wPrev, wNext)), normalW); // out through the tip of w
+    if (!first || !last) return;
+
+    // carry the frame along the path
+    let total = { x: 0, y: 0, z: 0, w: 1 };
+    let q = first;
+    let normal = normalU;
+    const step = (to) => {
+      let d = quatMul(to, quatConj(q));
+      if (d.w < 0) d = { x: -d.x, y: -d.y, z: -d.z, w: -d.w };
+      total = quatMul(d, total);
+      q = to;
+    };
+    let ok = true;
+    // is the way from u to w a flat sheet? (leaning no more than
+    // GUIDE_FLAT_LEAN from u's normal, and never GUIDE_FLAT_RISE of the
+    // distance out of u's plane)
+    let flat = Math.abs(dot(sub(pw, pu), normalU)) < GUIDE_FLAT_RISE * Math.hypot(...sub(pw, pu));
+    for (let i = 0; i + 1 < path.length && ok; i++) {
+      const tri = triangleOf.get(edgeKey(path[i], path[i + 1]));
+      const [t0, t1, t2] = tri.map(P);
+      let n = unit(cross(sub(t1, t0), sub(t2, t0)));
+      if (!n) {
+        ok = false;
+        break;
+      }
+      if (dot(n, normal) < 0) n = scale(n, -1);
+      normal = n;
+      if (dot(n, normalU) < GUIDE_FLAT_LEAN || Math.abs(dot(sub(P(path[i + 1]), pu), normalU)) > GUIDE_FLAT_RISE * Math.hypot(...sub(pw, pu))) flat = false;
+      const f = frame(sub(P(path[i + 1]), P(path[i])), n);
+      if (!f) ok = false;
+      else step(f);
+    }
+    // the walk arrives on w's triangle: on the same side of the surface as
+    // the join takes it to be, or the join is not one this guide understands
+    if (!ok || dot(normal, normalW) < 0) return;
+    step(last);
+
+    const sin = Math.hypot(total.x, total.y, total.z);
+    const theta = 2 * Math.atan2(sin, total.w); // 0 .. 2 pi
+    const axis = sin > 1e-9 ? [total.x / sin, total.y / sin, total.z / sin] : [0, 0, 0];
+    const ends = { pair, a: { strip: a.strip, s: a.s }, b: { strip: b.strip, s: b.s } };
+    if (theta >= GUIDE_SWING_FROM && path.length <= GUIDE_SWING_WAY) {
+      guides.push({ ...ends, theta, turn: scale(axis, 2 * Math.PI - theta) });
+      return;
+    }
+    // Not a sheet to roll up (a weave in the round, or a flap hanging off
+    // one): no guide. What `theta` means there is anyone's guess, and a
+    // rigid guide built on it fights the weave until it sticks; the ropes
+    // pull it as it is.
+    if (!flat) return;
+    const roll = unit(cross(normalU, sub(pw, pu))) || normalize(cross(normalU, sub(mid(uPrev, uNext), pu)), [1, 0, 0]);
+    const stations = [];
+    for (let i = GUIDE_STATION_EVERY; i < path.length - 2; i += GUIDE_STATION_EVERY) {
+      const crossing = model.crossings.get(path[i]);
+      if (crossing && crossing.passes.length) stations.push({ strip: crossing.passes[0].strip, s: state.passS[2 * crossing.index] });
+    }
+    rolling.push({ guide: guides.length, roll, made: scale(axis, theta), stations });
+    guides.push(ends);
+  });
+
+  // the rolling pairs: one axis for each seam, one way round for all. (A
+  // pair named the other way round has the opposite axis and means the
+  // same motion, so axes are compared and averaged up to sign.)
+  const taken = new Set();
+  rolling.forEach((first, i) => {
+    if (taken.has(i)) return;
+    const group = rolling.filter((other, j) => !taken.has(j) && Math.abs(dot(other.roll, first.roll)) > GUIDE_SAME_AXIS);
+    rolling.forEach((other, j) => {
+      if (group.includes(other)) taken.add(j);
+    });
+    const facing = group.map((other) => Math.sign(dot(other.roll, first.roll)));
+    const mean = unit(group.reduce((sum, other, k) => [0, 1, 2].map((d) => sum[d] + facing[k] * other.roll[d]), [0, 0, 0])) || first.roll;
+    group.forEach((other, k) => {
+      other.roll = scale(mean, facing[k]);
+    });
+  });
+  const lean = rolling.reduce((sum, r) => sum + dot(r.made, r.roll), 0);
+  const sense = lean < -GUIDE_LEAN_DEADBAND * rolling.length ? -1 : 1;
+  for (const r of rolling) {
+    const axis = scale(r.roll, sense);
+    const made = Math.max(dot(r.made, axis), 0);
+    Object.assign(guides[r.guide], { theta: made, turn: scale(axis, 2 * Math.PI - made) });
+    if (made < GUIDE_FLAT_BELOW) guides[r.guide].stations = r.stations;
+  }
+  return guides;
+}
+
+// Bringing a loose piece to where it is to be joined. When the two ends of
+// a pair are on different pieces of the design (WeaveGraph.addPiece), no
+// weave runs between them, so nothing has to bend: the smaller piece is
+// simply picked up, turned and put down where its ends meet the ends they
+// are paired with, as a weaver would offer up a cap to the place it is to
+// go. That is a rigid move of all its nodes, here, before any pull; the
+// caller rebuilds the world afterwards.
+//
+// The move is the rotation and shift that best take three points at each
+// of the piece's paired ends to where they should be once joined (least
+// squares, by Horn's method: the quaternion is the leading eigenvector of
+// a 4 x 4 matrix built from the two sets of points):
+// - the end itself, to the end it is paired with;
+// - a point one edge length off along its triangle's normal (as the
+//   boundary runs), to the same on the other: joined, the two normals agree;
+// - a point one edge length out along its tip, to one edge length back
+//   along the other's: joined, the tips point at each other.
+// So one pair is enough to place a piece (tip to tip, same side up), and
+// three settle it even when its ends are not the same distance apart as
+// the ends they are going to: it sits evenly between them, and the pull
+// closes what is left.
+//
+// Returns the pieces moved: [{ pairs, strips, shift }], `pairs` the indices
+// of the pairs that moved it, `strips` its strips, `shift` how far its
+// middle went.
+export function bringPieces(graph, model, state, pairs) {
+  const piece = graph.pieces();
+  const size = new Map();
+  for (const p of piece.values()) size.set(p, (size.get(p) || 0) + 1);
+  // the piece that moves for each pair: the smaller of the two it joins
+  // (the newer, the one with the later vertices, if they are the same size)
+  const moves = new Map(); // piece -> [{ pair, from, to }]
+  pairs.forEach(([u, w], pair) => {
+    const [pu, pw] = [piece.get(u), piece.get(w)];
+    if (pu === undefined || pw === undefined || pu === pw) return;
+    const smaller = size.get(pu) !== size.get(pw) ? size.get(pu) < size.get(pw) : u > w;
+    const [from, to] = smaller ? [u, w] : [w, u];
+    const moving = piece.get(from);
+    if (!moves.has(moving)) moves.set(moving, []);
+    moves.get(moving).push({ pair, from, to });
+  });
+
+  const pos = state.position;
+  const brought = [];
+  for (const [moving, ends] of moves) {
+    const P = (v) => {
+      const p = crossingPosition(model, state, v);
+      return p && [p.x, p.y, p.z];
+    };
+    // an end's place, its triangle's normal, and the way its tip points
+    const frame = (v) => {
+      const n = graph.apexNeighbors(v);
+      const [p, a, b] = [P(v), n && P(n.prev), n && P(n.next)];
+      if (!p || !a || !b) return null;
+      const normal = unit(cross(sub(a, p), sub(b, p)));
+      const tip = unit(sub(p, [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2, (a[2] + b[2]) / 2]));
+      return normal && tip ? { p, normal, tip } : null;
+    };
+    const here = [];
+    const there = [];
+    for (const { from, to } of ends) {
+      const [f, t] = [frame(from), frame(to)];
+      if (!f || !t) continue;
+      here.push(f.p, [f.p[0] + f.normal[0], f.p[1] + f.normal[1], f.p[2] + f.normal[2]], [f.p[0] + f.tip[0], f.p[1] + f.tip[1], f.p[2] + f.tip[2]]);
+      there.push(t.p, [t.p[0] + t.normal[0], t.p[1] + t.normal[1], t.p[2] + t.normal[2]], [t.p[0] - t.tip[0], t.p[1] - t.tip[1], t.p[2] - t.tip[2]]);
+    }
+    if (!here.length) continue;
+    const mean = (points) => points.reduce((sum, p) => [sum[0] + p[0] / points.length, sum[1] + p[1] / points.length, sum[2] + p[2] / points.length], [0, 0, 0]);
+    const [c0, c1] = [mean(here), mean(there)];
+    // S[i][j] = sum of here_i * there_j, about the two middles
+    const S = [
+      [0, 0, 0],
+      [0, 0, 0],
+      [0, 0, 0],
+    ];
+    here.forEach((h, k) => {
+      const [a, b] = [sub(h, c0), sub(there[k], c1)];
+      for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) S[i][j] += a[i] * b[j];
+    });
+    const N = [
+      [S[0][0] + S[1][1] + S[2][2], S[1][2] - S[2][1], S[2][0] - S[0][2], S[0][1] - S[1][0]],
+      [S[1][2] - S[2][1], S[0][0] - S[1][1] - S[2][2], S[0][1] + S[1][0], S[2][0] + S[0][2]],
+      [S[2][0] - S[0][2], S[0][1] + S[1][0], -S[0][0] + S[1][1] - S[2][2], S[1][2] + S[2][1]],
+      [S[0][1] - S[1][0], S[2][0] + S[0][2], S[1][2] + S[2][1], -S[0][0] - S[1][1] + S[2][2]],
+    ];
+    const [qw, qx, qy, qz] = leadingEigenvector(N);
+    const turn = (v) => {
+      // v turned by the unit quaternion (qw, qx, qy, qz)
+      const u = [qx, qy, qz];
+      const c = cross(u, v);
+      const cc = cross(u, c);
+      return [v[0] + 2 * (qw * c[0] + cc[0]), v[1] + 2 * (qw * c[1] + cc[1]), v[2] + 2 * (qw * c[2] + cc[2])];
+    };
+
+    const strips = [];
+    model.strips.forEach((strip, i) => {
+      if (piece.get(strip.verts[0]) !== moving) return;
+      strips.push(i);
+      const st = state.strips[i];
+      for (let k = 0; k < st.nodeCount; k++) {
+        const o = 3 * (st.nodeOffset + k);
+        const at = turn([pos[o] - c0[0], pos[o + 1] - c0[1], pos[o + 2] - c0[2]]);
+        pos.set([c1[0] + at[0], c1[1] + at[1], c1[2] + at[2]], o);
+        state.width.set(turn([state.width[o], state.width[o + 1], state.width[o + 2]]), o);
+      }
+    });
+    brought.push({ pairs: ends.map((e) => e.pair), strips, shift: Math.hypot(...sub(c1, c0)) });
+  }
+  if (brought.length) {
+    state.prev.set(pos);
+    updateDirectors(state);
+  }
+  return brought;
+}
+
+// The unit eigenvector of a symmetric matrix with the largest eigenvalue,
+// by Jacobi rotations.
+function leadingEigenvector(matrix) {
+  const n = matrix.length;
+  const A = matrix.map((row) => row.slice());
+  const V = A.map((_, i) => A.map((__, j) => (i === j ? 1 : 0)));
+  for (let sweep = 0; sweep < 50; sweep++) {
+    let off = 0;
+    for (let p = 0; p < n; p++) {
+      for (let q = p + 1; q < n; q++) {
+        off += A[p][q] * A[p][q];
+        if (Math.abs(A[p][q]) < 1e-300) continue;
+        const theta = (A[q][q] - A[p][p]) / (2 * A[p][q]);
+        const t = Math.sign(theta || 1) / (Math.abs(theta) + Math.sqrt(theta * theta + 1));
+        const cs = 1 / Math.sqrt(t * t + 1);
+        const sn = t * cs;
+        for (let k = 0; k < n; k++) {
+          const [akp, akq] = [A[k][p], A[k][q]];
+          A[k][p] = cs * akp - sn * akq;
+          A[k][q] = sn * akp + cs * akq;
+        }
+        for (let k = 0; k < n; k++) {
+          const [apk, aqk] = [A[p][k], A[q][k]];
+          A[p][k] = cs * apk - sn * aqk;
+          A[q][k] = sn * apk + cs * aqk;
+        }
+        for (let k = 0; k < n; k++) {
+          const [vkp, vkq] = [V[k][p], V[k][q]];
+          V[k][p] = cs * vkp - sn * vkq;
+          V[k][q] = sn * vkp + cs * vkq;
+        }
+      }
+    }
+    if (off < 1e-22) break;
+  }
+  let best = 0;
+  for (let i = 1; i < n; i++) if (A[i][i] > A[best][best]) best = i;
+  const v = V.map((row) => row[best]);
+  const length = Math.hypot(...v) || 1;
+  return v.map((x) => x / length);
 }
 
 // Punch: mirror the part of the weave within `radius` of `center` through

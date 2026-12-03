@@ -6,7 +6,7 @@ Serve the directory with `python3 serve.py` and open http://localhost:8000.
 
 Run tests with `npm test` (Node's built-in test runner; `npm install` first
 for the one dev dependency, Rapier). Run it after any change to
-`weaveGraph.js`, `strips.js`, `stripState.js` or `rapierWeave.js`.
+`weaveGraph.js`, `strips.js`, `stripState.js`, `rapierWeave.js` or `quat.js`.
 
 ## App shell (design-app)
 
@@ -19,9 +19,12 @@ and toolbar sit in its default slot, help in `slot="info"`, solver tuning in
 
 Document = `{ version: 1, graph: WeaveGraph.toJSON(), sigma, positions }`,
 positions being every graph vertex's `crossingPosition` (the graph's
-polygons carry a `size` when a cell has been resized). Every edit goes
-through `applyEdit` in `main.js`: undo/redo restore whole-document snapshots
-rather than calling `deleteAt`. A restore carries surviving strips over
+polygons carry a `size` when a cell has been resized; the graph has
+`boundary`, its first boundary loop, and also `boundaries`, all of them,
+only when there is more than one, so files without joins read as before).
+Every edit goes through `applyEdit` in `main.js`, or `recordEdit` when the
+edit took time and the "before" document was taken earlier (a join):
+undo/redo restore whole-document snapshots rather than calling `deleteAt`. A restore carries surviving strips over
 (`reconcileStripState`) and seeds only the vertices the current strips lack;
 opening a file or a sigma change rebuilds from scratch.
 
@@ -110,6 +113,83 @@ been placed on any vertex it created since). On a closed mesh the only
 deletable cell is the closing one.
 More needs to be specified about deletion, since the code is not working at the moment.
 
+### Several boundaries
+
+`graph.boundaries` is a list of loops (`graph.boundary` is the first, or
+`[]`; `isClosed()` means none). A new design has one; joining strip ends
+(below) can split a loop in two or merge two into one, and closing a loop
+removes it. Everything about placement is per loop: a nesting site lies on
+one loop, `apexCount(loopIndex)` counts one loop's apexes (all loops
+without an argument), `closingSize(v)` is the closing polygon of the loop
+`v` is on (without an argument, of the first closable loop), and a loop
+with no apex closes with its own `k`-gon while other loops stay open.
+`placementTargets()` lists the nesting vertices of loops with two or more
+apexes plus every vertex of a closable loop.
+
+A vertex can be on the boundary twice: a **pinch**, the result of a join
+with nothing closed around it. It has 2 faces (two weave triangles, tip to
+tip) and a gap on both sides. It is an ordinary crossing for the strips
+(`degree4VertexNeighbors()` takes each gap's two loop neighbours as
+consecutive in the ring), but `nestingSiteAt` returns null for it, it is
+not a click target, a site containing one refuses placement, and a loop
+through one is not closable. So face counts are: 1 apex, 2 pinch, 3
+nesting vertex, 4 interior.
+
+### Loose pieces
+
+A design need not be in one piece. `addPiece(n)` adds another n-gon cell
+with its triangles and its own boundary loop, attached to nothing
+(`seedPolygon` is `reset` plus `addPiece`); `pieces()` maps every vertex to
+the number of the piece it is in. A loose piece is grown like the first
+(placement is per loop already), has no record, so it cannot be deleted
+(undo removes it), and becomes part of another piece when an end of one is
+joined to an end of the other: `joinApexes` merges the two loops. In the
+app: "Add a loose hexagon" (and the other polygons) in the menu puts the
+piece beside the design as the camera sees it, facing the camera, and
+steps the camera back if it would be out of view.
+
+This is how to add a cap, or anything else that would have to be bent a
+long way round to reach: build it loose, then join it on (see
+`bringPieces` under Join). It was the user's suggestion, after pulling a
+flap 15 edge lengths over failed every way tried.
+
+### Joining strip ends (`joinApexes`)
+
+`joinApexes(pairs, checkOnly)` welds each pair of apexes into one vertex,
+all pairs at once, or changes nothing and returns `{ error }` (the message
+is shown to the user). Each weld merges two apex triangles' tips; the ring
+at the new vertex is `a, b, c, d` where one loop ran `a, u, b` and the
+other `c, w, d`, so each strip that ended at `u` runs straight on into the
+strip that ended at `w` on the same side (`prev` to `prev`, `next` to
+`next`). That is the untwisted join, the only one so far; the other
+pairing (`prev` to `next`) would be the half-twisted join.
+
+- Two apexes on the same loop: the loop splits in two, both through the
+  new vertex. On different loops: the two loops merge into one, through the
+  new vertex twice. Either way the new vertex starts as a pinch.
+- Refused: an apex used twice, a vertex that is not an apex, two apexes
+  whose triangles share a corner (their four neighbours must be distinct;
+  that case is what a fuse placement is for), and any batch leaving a loop
+  of fewer than 3 vertices.
+- Afterwards every loop through a joined vertex that has no apex, no
+  repeated vertex and 3 to `MAX_AUTO_CLOSE` (8) vertices is closed with its
+  polygon (`polygonIds` in the result; recorded as `close`, so it can be
+  deleted and placed again). This is what makes a seam: join the ends
+  either side of a notch and the cell between them is closed; join two
+  neighbouring pairs across a gap and the hexagon between them is closed,
+  so each joined vertex ends up as an ordinary nesting vertex.
+- The polygons that created the joined apexes get `childCount` bumped, so
+  they are no longer deletable. Delete never undoes a weld; undo does.
+- `apexNeighbors(v)` gives an apex's two loop neighbours, `apexVertices()`
+  every strip end.
+
+Checked by fuzzing placements, joins and deletions at random (five seeds,
+3000 designs each, about 4000 joins per seed, plus a smaller copy in
+`weaveGraph.test.js`): every edge borders one triangle and at most one
+polygon, the open edges are exactly the loop edges, face counts match the
+table above, no crossing is irregular, open strips equal apexes, and JSON
+round trips.
+
 **Seeding fresh vertex positions** (`seeding.js`'s `seedPlacementPositions`):
 the fresh polygon vertices come from the unit-edge regular n-gon that best
 fits the site's existing chain (least squares over rigid motions; the chain
@@ -157,7 +237,10 @@ located only through `crossingPosition()`, and edits go through
 `reconcileStripState` (span-by-span carry-over; every newly generated span
 gets exactly its wanted length of material, `edgeLength` = 1 times the size
 of the cell it borders, scaled onto the seeded curve, because crossings are
-pinned and a seeded length would be permanent).
+pinned and a seeded length would be permanent). After a join the vertex
+ids at the weld have changed, so `reconcileStripState` takes `formerIds`
+(kept id to the ids merged into it) and looks spans up under the old ids
+too: both halves of each joined strip carry over as they are.
 
 ### Cell sizes
 
@@ -306,6 +389,156 @@ mirrors the weave around that cell so it curls the other way.
   redo put every vertex back where the snapshot has it (other edits keep
   the current pose, see App shell).
 - The mirror uses no face normals, so it is orientation-agnostic.
+
+### Join (main.js join mode, `joinTies`, `joinGuides`, `startPull`)
+
+The user picks pairs of strip ends, then joins them all at once: the
+physics brings every pair together while the rest of the weave relaxes
+around them, and only when all have met does the graph change.
+
+- **Ties.** A join makes each strip ending at one apex continue into a
+  strip ending at the other, so each such pair of strips has to lie on one
+  line, end over end. `joinTies` (stripState.js) returns three ties per
+  pair of strips, at the crossing and 0.25 either side of it (under the 0.3
+  a strip runs past its end apex): six per pair of ends. A tie becomes a
+  Rapier rope joint, a limit on distance, shortened to one thickness.
+- **Ropes alone tangle the weave** (this was the first version). They say
+  how far apart, not which way round, and the ends move faster than a bend
+  travels through the weave. Measured: a row of 16 hexagons arrived with
+  two full twists in it (its rims linked twice); a 12 x 4 sheet folded into
+  a figure of eight with strips through each other; a row of 10 passed
+  through itself about 50 times on the way.
+- **Guides** (`joinGuides` in stripState.js, long comment there) say which
+  way round. Walk from the tip of u through the weave and out through the
+  tip of w, carrying a frame (heading, surface normal). After the join that
+  walk is a closed loop and the frame has made one full turn; today it has
+  made `theta` of it (followed as a quaternion, since rotations a full turn
+  apart look alike: 0 for a flat row, 180 degrees for the two ends either
+  side of a notch that will close on a triangle, 240 for a square). The
+  pull makes the rest, one of two ways:
+  - *swing shut* (150 degrees or more made already, and the way no more
+    than 8 crossings long): carry on about the same axis. Two ends either
+    side of a notch.
+  - *roll* (otherwise, and only if the way is a flat sheet: no crossing on
+    it leaning more than 30 degrees from u's normal or rising more than
+    0.15 of the distance out of u's plane): a full turn about the axis in
+    the surface, across
+    the line from u to w, less whatever is already made about that axis.
+    Turn in the surface's own plane (two ends that do not face each other)
+    is left to the ropes: a weave cannot turn in its plane. All rolling
+    pairs of one join go the same way round (the way they already lean, if
+    they do), and pairs whose axes are within 45 degrees share their mean
+    axis; each pair's own is across its own line and good to a degree, and
+    a degree is half an edge at the far end of a long sheet.
+- **How a guide is enforced** (`startPull`, `advancePull` in
+  rapierWeave.js): a fixed joint between one strip's end plate at u and the
+  plate it must meet at w, re-created every step with new frames, taking
+  the w plate (seen from the u plate) through its turn at a steady rate
+  while the line between them turns at half that rate and shortens as the
+  chord of an evenly rolled arc does. It stops 0.4 short and the ropes
+  finish (60 frames), because the guide knows the ends only as rigid
+  frames.
+- **Stations.** A roll that starts flat (under 0.5 rad made) is the rolling
+  of a flat sheet, which says where every point goes, so every third
+  crossing along the way from u to w is held too, each tied to the one
+  before it, plus w tied to u. Without stations a long row rolls up from
+  both ends into two tall arms on a flat middle and the arms flop over
+  (row of 16: folded into a figure of eight). Tied all to u's plate the
+  solver could not satisfy them (errors over an edge length); a chain it
+  can, and the direct u to w tie keeps the chain's errors from adding up.
+- **Pacing.** The pull's clock runs at full speed only while the sharpest
+  bend between neighbouring plates is under a limit (what the weave started
+  with, plus the turn shared evenly along the way, plus 12 degrees), slows
+  above it and all but stops 15 degrees beyond. So `pullProgress` reports
+  the clock, not steps taken, and a pull takes as long as the weave needs:
+  about 9 s for a row of 6, 12 s for a row of 10, 22 s for a row of 16 or a
+  12 x 4 sheet. Raising the damping does not help (slower, no cleaner).
+- **Damping drops to 0.02 during a pull** and comes back in `endPull`
+  (`setWeaveParams` leaves damping alone meanwhile). The usual damping is
+  a drag against the world and holds the middle of a sheet back.
+- **Loose pieces are brought, not pulled** (`bringPieces` in
+  stripState.js, called by `startJoin` before anything else). When the two
+  ends of a pair are on different pieces, the smaller piece (the newer, if
+  equal) is moved rigidly, all its nodes at once like a punch, to where
+  its paired ends meet their partners: the least-squares fit (Horn's
+  quaternion method) taking, for each pair, the end, a point along its
+  triangle's normal and a point along its tip to the partner's end, normal
+  and reversed tip. One pair places a piece exactly; three seat a cap
+  whose ends are closer together than the ends they go to evenly between
+  them, and the ropes close the rest. Only the world is rebuilt. Such
+  pairs get no guide (no way through the weave between them) and are never
+  "crossed". Measured on the user's model: a loose flower of 7 hexagons
+  paired by three ends to ends of three octagons 9.5 to 10.7 apart was
+  set down with gaps of 1.6 to 2.6, joined in 201 frames, and settled with
+  curl 25, twist 18 (22 and 9 before), nothing flipped.
+- **Weld.** `main.js` (`advanceJoin`) finishes when the ropes are fully in
+  and the widest gap is under 2.5 thicknesses: `endPull`, `joinApexes`,
+  `rebuildStrips` with `formerIds`. No crossing moves more than 0.1 at the
+  weld. If the gap is still wider 240 frames after the ropes are in, or the
+  user presses Escape, the document from before the pull is restored with
+  `exactPose` and nothing is changed. The edit is recorded with that
+  earlier document as its "before", with `exactPose`, so undo puts the
+  sheet back flat rather than leaving it rolled up with its seam cut.
+- **Measured with guides** (Node, settled 1200 frames after the weld; curl
+  and twist are the largest angle between neighbouring plates; "through" is
+  how many times a strip's edge passes through another strip's surface):
+  row of 6 into a ring: curl 17, twist 8, through 0.
+  row of 10: curl 10, twist 5, through 0 (ropes only: 24, 13, 2).
+  row of 16: curl 7, twist 3, through 0, rims not linked (ropes only: curl
+  82, through 24, rims linked twice).
+  8 x 3 sheet end to end: curl 12, twist 5, through 0.
+  12 x 4 sheet along a slanting seam of 5 pairs: curl 10, twist 5, through
+  0 (ropes only: curl 40, through 21).
+  One pair of a seam only, then the next: both fine; the second is a swing.
+  Five notches of a pentagon dome at once (closing squares): through 0.
+  Row of 3 into a ring of 4: curl 41, through 13. Too tight to weave, as is
+  six triangles round a flower of seven hexagons; the app lets the user.
+- **Crossed pairs.** `graph.crossedPairs(pairs)` finds pairs on one loop
+  that interleave. They are nearly always a seam matched the wrong way
+  round, and the weave has to pass through itself to join them (strips
+  have no colliders, so it does). Join mode warns once, naming the pairs
+  by colour, and a second Join now goes ahead: crossed pairs are also how
+  a handle is made.
+- Join mode state (`joinPairs`, `joinPick`, `joining`, `joinWarned`) is
+  not part of the document. Pairs survive a mode change and are dropped
+  when either end stops being an apex. While a pull runs, clicks and mode
+  changes are ignored; a world rebuilt under it (new document, flip, strip
+  width) ends it with nothing joined.
+- **Everything else gets no guide** and is pulled by ropes alone, paced:
+  ways through a weave in the round, flaps, and a walk that arrives at w
+  on the other side of the surface from the one the join assumes. On a
+  user's model (139 cells, hexagons and octagons, a surface in the round
+  with a flat flap of 5 hexagons growing off one octagon) `theta` came out
+  anywhere from 0 to 280 degrees for neighbouring choices of ends, and
+  rigid guides built on it fought the weave until the pull stuck and
+  wiggled. So: a guide that the weave will not follow (the clock crawling
+  for 240 steps) is taken off and the ropes carry on, taking as long as
+  the distance left needs; and main.js gives a join up after 90 seconds,
+  restoring the design.
+- **Not solved: a flap that has to be brought over.** On that model the
+  flap has to swing about 180 degrees about its root to meet ends 15 edge
+  lengths away. Ropes on its tip fold the tip over (sharpest bend 56 to 72
+  degrees) and leave strips through each other. Tried, and not kept:
+  - resting angles on the strip joints, to bend the weave toward itself
+    (in `/tmp` only): the weave follows its resting shape far too slowly
+    over any length. Asked for a half roll all at once, a row of 2
+    hexagons was there in 150 steps, a row of 4 took 1200, a row of 10 was
+    41% there after 1200, with stronger motors, force-based motors and 128
+    solver iterations all making no difference. Bends travel slowly in
+    this model; that is also why a pull at the ends folds the ends.
+  - a rigid guide swinging the flap about its neck: two such guides on one
+    flap tore it (15% stretch); one moved it a fifth of the way.
+  - turning the flap's nodes about its neck directly, as Punch mirrors
+    them: the neck is found well enough (slice the weave across the way
+    from end to end, count the spans from slice to slice, take the first
+    narrowing), but the crease has to be a clean line through every span of
+    the neck and nothing else, or the fold tears (400% stretch measured).
+    This is the one to finish: a Fold tool, the user picking the flap and
+    the angle, would also be more use than a fold hidden inside Join.
+- `quat.js` holds the quaternion helpers both files use.
+- Not done yet: half-twisted joins (Moebius seams), which need the other
+  ring order in `joinApexes` and guides that turn the strip over; and
+  colliders, which would stop strips passing through each other at all.
 
 **Do not assume orientability when reasoning about face normals here** —
 the user flagged early that the eventual mesh editor should support

@@ -35,12 +35,15 @@
         <button class="mode-btn" data-n="8">Octagon<span class="n">8</span></button>
       </div>
       <div class="group">
+        <button class="mode-btn join-btn" id="join-mode">Join</button>
+        <button class="mode-btn join-go" id="join-go" hidden>Join now</button>
         <button class="mode-btn grow-btn" id="grow-mode">Grow</button>
         <button class="mode-btn shrink-btn" id="shrink-mode">Shrink</button>
         <button class="mode-btn punch-btn" id="punch-mode">Punch</button>
         <button class="mode-btn delete-btn" id="delete-mode">Delete</button>
       </div>
     </div>
+    <div id="status-line" hidden></div>
   </div>
 
   <div slot="info" class="panel-content">
@@ -60,6 +63,24 @@
       A cell that is not a hexagon makes the weave curl, and which way it
       curls is left to chance. In Punch mode, click the marker in such a cell
       to push the weave around it through to the other side.
+    </p>
+    <p>
+      Strip ends can be joined to each other. In Join mode, click two ends
+      to make a pair (a line shows it), as many pairs as you like, then Join
+      now. All the pairs are drawn together at once while the rest of the
+      weave relaxes around them, and each becomes one crossing. Cells of up
+      to eight sides enclosed between joined pairs are closed for you. The
+      pull goes at the pace the weave can follow, so a long sheet takes a
+      while; Esc cancels it. If a pair cannot reach, nothing is changed.
+    </p>
+    <p>
+      A design can have loose pieces. "Add a loose hexagon" (or any other
+      polygon) in the menu puts a new cell beside the design, not attached
+      to it. Grow it like the rest, then in Join mode pair its strip ends
+      with ends on the main design: Join now picks the piece up, turns it
+      and sets it down where those ends meet, then joins them. One pair is
+      enough to place a piece; three hold it square, as for a cap between
+      three arms.
     </p>
     <p>
       Cells need not all be the same size. In Grow or Shrink mode, click

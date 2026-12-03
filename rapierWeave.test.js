@@ -10,8 +10,17 @@ import assert from "node:assert/strict";
 import { WeaveGraph } from "./weaveGraph.js";
 import { DEFAULT_STRIP_PARAMS as params, buildStripModel, crossingPosition, stripPointAt } from "./strips.js";
 import { seedPlacementPositions } from "./seeding.js";
-import { reconcileStripState, punchStripState } from "./stripState.js";
-import { DEFAULT_RAPIER_PARAMS as rapierParams, initRapier, createWeave, stepWeave, disposeWeave } from "./rapierWeave.js";
+import { reconcileStripState, punchStripState, joinTies, joinGuides, bringPieces } from "./stripState.js";
+import {
+  DEFAULT_RAPIER_PARAMS as rapierParams,
+  initRapier,
+  createWeave,
+  stepWeave,
+  disposeWeave,
+  startPull,
+  pullProgress,
+  endPull,
+} from "./rapierWeave.js";
 
 before(() => initRapier());
 
@@ -641,5 +650,288 @@ describe("cell sizes", () => {
     assert.equal(flippedCrossings(reopened), 0);
     disposeWeave(w.weave);
     disposeWeave(reopened.weave);
+  });
+});
+
+// ---- joining strip ends -----------------------------------------------------
+
+// A flat row of hexagons along x.
+function row(count) {
+  let { g, w } = seed();
+  run(w, 60);
+  for (let i = 1; i < count; i++) {
+    let best = null;
+    let bestScore = -Infinity;
+    for (const v of g.placementTargets()) {
+      const p = crossingPosition(w.model, w.state, v);
+      const score = p.x - 0.3 * Math.abs(p.y);
+      if (score > bestScore) {
+        bestScore = score;
+        best = v;
+      }
+    }
+    w = place(g, w, best, 6);
+    run(w, 150);
+  }
+  run(w, 400);
+  return { g, w };
+}
+
+// The two pairs of strip ends, as far apart as they come, whose joining
+// rolls the row into a ring: one new hexagon between them, two rims.
+function ringSeam(g, w) {
+  const loop = g.boundary;
+  const ends = loop.filter((v) => g.faceCount(v) === 1);
+  const m = ends.length;
+  const gap = ([u, v]) => {
+    const [p, q] = [crossingPosition(w.model, w.state, u), crossingPosition(w.model, w.state, v)];
+    return Math.hypot(p.x - q.x, p.y - q.y, p.z - q.z);
+  };
+  let best = null;
+  for (let i = 0; i < m; i++) {
+    for (let j = 0; j < m; j++) {
+      const pairs = [
+        [ends[i], ends[j]],
+        [ends[(i + 1) % m], ends[(j - 1 + m) % m]],
+      ];
+      if (new Set(pairs.flat()).size !== 4) continue;
+      const copy = new WeaveGraph();
+      copy.loadJSON(JSON.parse(JSON.stringify(g.toJSON())));
+      const result = copy.joinApexes(pairs);
+      if (result.error || result.polygonIds.length !== 1 || copy.boundaries.length !== 2) continue;
+      if (copy.polygons.get(result.polygonIds[0]).verts.length !== 6) continue;
+      const far = Math.min(...pairs.map(gap));
+      if (!best || far > best.far) best = { pairs, far };
+    }
+  }
+  return best;
+}
+
+// As main.js joins: guide the ends round and pull them together until the
+// ropes are in and the ends have met, take the ropes off, weld, reconcile
+// (telling it which vertices were merged), rebuild the world. `during` is
+// called after every step.
+function pullTogether(g, w, pairs, during = () => {}) {
+  const ties = joinTies(g, w.model, w.state, pairs, 0.25);
+  startPull(w.weave, ties, params.thickness, joinGuides(g, w.model, w.state, pairs));
+  const tolerance = 2.5 * params.thickness;
+  let frames = 0;
+  let waited = 0;
+  let progress = pullProgress(w.weave);
+  // the pull paces itself, so it may take more steps than `progress.frames`
+  while (!(progress.arrived && progress.maxGap <= tolerance) && frames < 20 * progress.frames && waited < 240) {
+    stepWeave(w.weave, rapierParams);
+    progress = pullProgress(w.weave);
+    frames++;
+    if (progress.arrived) waited++;
+    during(frames, progress);
+  }
+  return { frames, progress, tolerance };
+}
+
+// How many times one closed line of points winds through another (the
+// Gauss linking number, by the solid angles of pairs of segments). The two
+// rims of a band rolled into a ring are not linked; every full twist in the
+// band links them once more.
+function linkingNumber(A, B) {
+  const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+  const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+  const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  const unit = (a) => {
+    const l = Math.hypot(...a) || 1;
+    return a.map((x) => x / l);
+  };
+  const asin = (x) => Math.asin(Math.max(-1, Math.min(1, x)));
+  let sum = 0;
+  for (let i = 0; i < A.length; i++) {
+    for (let j = 0; j < B.length; j++) {
+      const [a, b, c, d] = [A[i], A[(i + 1) % A.length], B[j], B[(j + 1) % B.length]];
+      const [r13, r14, r23, r24] = [sub(c, a), sub(d, a), sub(c, b), sub(d, b)];
+      const n = [unit(cross(r13, r14)), unit(cross(r14, r24)), unit(cross(r24, r23)), unit(cross(r23, r13))];
+      const omega = asin(dot(n[0], n[1])) + asin(dot(n[1], n[2])) + asin(dot(n[2], n[3])) + asin(dot(n[3], n[0]));
+      sum += omega * Math.sign(dot(cross(sub(d, c), sub(b, a)), r13));
+    }
+  }
+  return sum / (4 * Math.PI);
+}
+
+// The sharpest bend between neighbouring segments of any strip, in degrees.
+function sharpestBend(w) {
+  const { state } = w;
+  let worst = 0;
+  for (const st of state.strips) {
+    const P = (k) => [0, 1, 2].map((d) => state.position[3 * (st.nodeOffset + k) + d]);
+    for (let k = 1; k + 1 < st.nodeCount; k++) {
+      const [a, b, c] = [P(k - 1), P(k), P(k + 1)];
+      const u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+      const v = [c[0] - b[0], c[1] - b[1], c[2] - b[2]];
+      const cos = (u[0] * v[0] + u[1] * v[1] + u[2] * v[2]) / (Math.hypot(...u) * Math.hypot(...v));
+      worst = Math.max(worst, (Math.acos(Math.max(-1, Math.min(1, cos))) * 180) / Math.PI);
+    }
+  }
+  return worst;
+}
+
+function weld(g, w, pairs) {
+  endPull(w.weave, rapierParams);
+  const result = g.joinApexes(pairs);
+  const formerIds = new Map();
+  for (const { kept, removed } of result.welds) formerIds.set(kept, [...(formerIds.get(kept) || []), removed]);
+  const model = buildStripModel(g, w.model);
+  const state = reconcileStripState(w.model, w.state, model, new Map(), params, formerIds);
+  disposeWeave(w.weave);
+  return { result, w: { model, state, weave: createWeave(model, state, rapierParams, params) } };
+}
+
+describe("joining strip ends", () => {
+  test("a row of hexagons rolls into a ring when its ends are joined", () => {
+    let { g, w } = row(6);
+    const seam = ringSeam(g, w);
+    assert.ok(seam, "two pairs that roll the row into a ring");
+    assert.ok(seam.far > 8, `the ends start far apart: ${seam.far}`);
+    assert.ok(measure(w).zMax - measure(w).zMin < 0.5, "the row starts flat");
+    const damping = w.weave.plates[0][0].linearDamping();
+
+    // the pull: the ends are turned round to face each other on the way, at
+    // a pace the rest of the row can follow, so it never folds sharply
+    const ties = joinTies(g, w.model, w.state, seam.pairs, 0.25);
+    assert.equal(ties.length, 12);
+    let sharpest = 0;
+    const pulled = pullTogether(g, w, seam.pairs, () => {
+      sharpest = Math.max(sharpest, sharpestBend(w));
+    });
+    // (measured: 20 degrees; 38 when the ends are only pulled together)
+    assert.ok(sharpest < 30, `sharpest bend on the way ${sharpest}`);
+    assert.ok(pulled.progress.arrived);
+    assert.ok(pulled.progress.maxGap <= pulled.tolerance, `widest gap ${pulled.progress.maxGap}`);
+    assert.deepEqual([...pulled.progress.gapByPair.keys()].sort(), [0, 1]);
+    assert.equal(stepWeave(w.weave, rapierParams), Infinity, "a weave being pulled never counts as settled");
+    assert.ok(w.weave.plates[0][0].linearDamping() < damping, "less damping while pulling");
+    const during = measure(w);
+    assert.ok(during.finite);
+    assert.ok(during.stretch < 0.01, `stretch while pulled ${during.stretch}`);
+    assert.equal(flippedCrossings(w), 0);
+    const where = new Map([...w.model.crossings.keys()].map((v) => [v, crossingPosition(w.model, w.state, v)]));
+
+    // the weld
+    const vertices = g.vertices.size;
+    const joined = weld(g, w, seam.pairs);
+    w = joined.w;
+    assert.equal(g.vertices.size, vertices - 2);
+    assert.equal(g.polygons.size, 7);
+    assert.equal(g.boundaries.length, 2);
+    assert.equal(w.weave.pull, null);
+    assert.equal(w.weave.plates[0][0].linearDamping(), damping, "the usual damping is back");
+    // nothing jumps: every crossing is where the pull left it
+    let moved = 0;
+    for (const v of w.model.crossings.keys()) {
+      const p = crossingPosition(w.model, w.state, v);
+      const q = where.get(v);
+      moved = Math.max(moved, Math.hypot(p.x - q.x, p.y - q.y, p.z - q.z));
+    }
+    assert.ok(moved < 0.1, `a crossing moved ${moved} at the weld`);
+    // the strips that were joined kept their material: every span one edge long
+    for (const [key, ds] of spanMaterial(w)) assert.ok(Math.abs(ds - 1) < 0.08, `span ${key}: ${ds}`);
+
+    run(w, 900);
+    const after = measure(w);
+    assert.ok(after.finite);
+    assert.ok(after.stretch < 0.005, `stretch ${after.stretch}`);
+    assert.equal(flippedCrossings(w), 0);
+    assert.ok(maxTwist(w) < 20, `twist ${maxTwist(w)}`);
+    assert.ok(after.spanMin > 0.9, `shortest span ${after.spanMin}`);
+    assert.ok(after.zMax - after.zMin > 2, "the ring stands up out of the plane");
+    // a plain ring: its two rims are not wound through each other, as they
+    // would be had the row turned over on the way
+    const rims = g.boundaries.map((loop) => loop.map((v) => {
+      const p = crossingPosition(w.model, w.state, v);
+      return [p.x, p.y, p.z];
+    }));
+    assert.ok(Math.abs(linkingNumber(rims[0], rims[1])) < 0.1, `rims linked ${linkingNumber(rims[0], rims[1])}`);
+    disposeWeave(w.weave);
+  });
+
+  test("taking the ropes off without welding lets the weave go", () => {
+    const { g, w } = row(3);
+    const ends = g.apexVertices();
+    const far = (u, v) => {
+      const [p, q] = [crossingPosition(w.model, w.state, u), crossingPosition(w.model, w.state, v)];
+      return Math.hypot(p.x - q.x, p.y - q.y, p.z - q.z);
+    };
+    // the two ends furthest apart
+    let pair = null;
+    for (const u of ends) for (const v of ends) if (u < v && (!pair || far(u, v) > far(...pair))) pair = [u, v];
+    const start = far(...pair);
+    const damping = w.weave.plates[0][0].linearDamping();
+    assert.equal(pullProgress(w.weave), null);
+    const joints = w.weave.world.impulseJoints.len();
+    assert.ok(startPull(w.weave, joinTies(g, w.model, w.state, [pair], 0.25), params.thickness) > 0);
+    for (let f = 0; f < 40; f++) stepWeave(w.weave, rapierParams);
+    const progress = pullProgress(w.weave);
+    assert.equal(progress.arrived, false);
+    assert.ok(w.weave.world.impulseJoints.len() > joints, "ropes hold the ends");
+    assert.ok(far(...pair) < start - 0.2, "the ends are on their way");
+    endPull(w.weave, rapierParams);
+    assert.equal(pullProgress(w.weave), null);
+    assert.equal(w.weave.plates[0][0].linearDamping(), damping);
+    assert.equal(w.weave.world.impulseJoints.len(), joints, "the ropes are gone");
+    run(w, 600);
+    const after = measure(w);
+    assert.ok(after.finite);
+    assert.ok(after.stretch < 0.005);
+    assert.equal(flippedCrossings(w), 0);
+    disposeWeave(w.weave);
+  });
+});
+
+// ---- a loose piece joined on ------------------------------------------------
+
+describe("joining a loose piece", () => {
+  test("a loose hexagon is brought to the end it is paired with and joined", () => {
+    let { g, w } = seed();
+    run(w, 60);
+    const baseEnds = g.apexVertices();
+    // a second hexagon, off to one side and tilted
+    const { polyVerts, apexVerts } = g.addPiece(6);
+    const seeded = new Map();
+    const put = (v, r, a) => seeded.set(v, { x: 6 + r * Math.cos(a), y: 2 + r * Math.sin(a) * Math.cos(0.6), z: 3 + r * Math.sin(a) * Math.sin(0.6) });
+    polyVerts.forEach((v, i) => put(v, 1, (Math.PI / 3) * i));
+    apexVerts.forEach((v, i) => put(v, Math.sqrt(3), (Math.PI / 3) * (i + 0.5)));
+    {
+      const model = buildStripModel(g, w.model);
+      const state = reconcileStripState(w.model, w.state, model, seeded, params);
+      disposeWeave(w.weave);
+      w = { model, state, weave: createWeave(model, state, rapierParams, params) };
+    }
+    run(w, 60);
+    assert.equal(new Set(g.pieces().values()).size, 2);
+
+    const pairs = [[apexVerts[0], baseEnds[2]]];
+    const far = (pair) => {
+      const [p, q] = pair.map((v) => crossingPosition(w.model, w.state, v));
+      return Math.hypot(p.x - q.x, p.y - q.y, p.z - q.z);
+    };
+    assert.ok(far(pairs[0]) > 4);
+    // as main.js does: bring the piece, rebuild the world, pull, weld
+    assert.equal(bringPieces(g, w.model, w.state, pairs).length, 1);
+    disposeWeave(w.weave);
+    w.weave = createWeave(w.model, w.state, rapierParams, params);
+    assert.ok(far(pairs[0]) < 0.01, "the piece is where it is to be joined");
+    const pulled = pullTogether(g, w, pairs);
+    assert.ok(pulled.progress.arrived);
+    assert.ok(pulled.progress.maxGap <= pulled.tolerance);
+    const joined = weld(g, w, pairs);
+    w = joined.w;
+    assert.equal(new Set(g.pieces().values()).size, 1);
+    assert.equal(g.boundaries.length, 1);
+    run(w, 600);
+    const after = measure(w);
+    assert.ok(after.finite);
+    assert.ok(after.stretch < 0.005, `stretch ${after.stretch}`);
+    assert.equal(flippedCrossings(w), 0);
+    assert.ok(maxTwist(w) < 10, `twist ${maxTwist(w)}`);
+    // two hexagons tip to tip, lying flat together
+    assert.ok(after.spanMin > 0.9);
+    disposeWeave(w.weave);
   });
 });

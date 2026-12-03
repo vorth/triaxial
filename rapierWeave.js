@@ -31,6 +31,7 @@
 
 import RAPIER from "@dimforge/rapier3d-compat";
 import { updateDirectors } from "./stripState.js";
+import { quatFromFrame, quatConj, quatMul, quatAxisAngle, rotate } from "./quat.js";
 
 export const DEFAULT_RAPIER_PARAMS = {
   stepsPerFrame: 1,
@@ -94,60 +95,6 @@ function normalize(a, fallback) {
   return len > 1e-12 ? [a[0] / len, a[1] / len, a[2] / len] : fallback;
 }
 
-// Rotation (as {x,y,z,w}) whose columns are the orthonormal frame X, Y, Z.
-function quatFromFrame(X, Y, Z) {
-  const [m00, m10, m20] = X;
-  const [m01, m11, m21] = Y;
-  const [m02, m12, m22] = Z;
-  const tr = m00 + m11 + m22;
-  let x, y, z, w;
-  if (tr > 0) {
-    const s = 2 * Math.sqrt(tr + 1);
-    w = s / 4;
-    x = (m21 - m12) / s;
-    y = (m02 - m20) / s;
-    z = (m10 - m01) / s;
-  } else if (m00 > m11 && m00 > m22) {
-    const s = 2 * Math.sqrt(1 + m00 - m11 - m22);
-    w = (m21 - m12) / s;
-    x = s / 4;
-    y = (m01 + m10) / s;
-    z = (m02 + m20) / s;
-  } else if (m11 > m22) {
-    const s = 2 * Math.sqrt(1 + m11 - m00 - m22);
-    w = (m02 - m20) / s;
-    x = (m01 + m10) / s;
-    y = s / 4;
-    z = (m12 + m21) / s;
-  } else {
-    const s = 2 * Math.sqrt(1 + m22 - m00 - m11);
-    w = (m10 - m01) / s;
-    x = (m02 + m20) / s;
-    y = (m12 + m21) / s;
-    z = s / 4;
-  }
-  return { x, y, z, w };
-}
-
-const quatConj = (q) => ({ x: -q.x, y: -q.y, z: -q.z, w: q.w });
-function quatMul(a, b) {
-  return {
-    x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
-    y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
-    z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
-    w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
-  };
-}
-
-// Local vector v rotated by unit quaternion q.
-function rotate(q, v) {
-  const { x, y, z, w } = q;
-  const tx = 2 * (y * v[2] - z * v[1]);
-  const ty = 2 * (z * v[0] - x * v[2]);
-  const tz = 2 * (x * v[1] - y * v[0]);
-  return [v[0] + w * tx + (y * tz - z * ty), v[1] + w * ty + (z * tx - x * tz), v[2] + w * tz + (x * ty - y * tx)];
-}
-
 // Plate frame for segment j of a strip (nodes j -> j+1), from the state.
 function segmentFrame(state, st, j) {
   const m = st.nodeCount;
@@ -193,7 +140,7 @@ export function createWeave(model, state, params, stripParams) {
   world.timestep = DT;
   world.numSolverIterations = params.iterations;
   // halfLen[i][j]: current half-length of plate j of strip i (see easing)
-  const weave = { world, model, state, plates: [], springJoints: [], halfLen: [], ease: null };
+  const weave = { world, model, state, plates: [], springJoints: [], halfLen: [], ease: null, pull: null };
   const easeFrames = params.easeFrames ?? 0;
   const ease = { frame: 0, frames: easeFrames, plates: [], joints: [], pins: [] };
 
@@ -316,13 +263,7 @@ export function createWeave(model, state, params, stripParams) {
 // Apply changed tuning to a live weave.
 export function setWeaveParams(weave, params) {
   weave.world.numSolverIterations = params.iterations;
-  const damp = dampingFor(params.damping);
-  for (const bodies of weave.plates) {
-    for (const b of bodies) {
-      b.setLinearDamping(damp);
-      b.setAngularDamping(damp);
-    }
-  }
+  if (!weave.pull) setDamping(weave, params.damping); // a pull has its own damping until it ends
   for (const handle of weave.springJoints) configureSprings(weave, handle, params);
 }
 
@@ -333,13 +274,337 @@ export function setWeaveParams(weave, params) {
 // the world is still easing in it reports Infinity: easing starts from
 // rest, so its first frames can be quieter than any settle threshold.
 export function stepWeave(weave, params) {
-  const easing = weave.ease !== null;
+  const busy = weave.ease !== null || weave.pull !== null;
   for (let k = 0; k < params.stepsPerFrame; k++) {
     if (weave.ease) advanceEase(weave);
+    if (weave.pull) advancePull(weave);
     weave.world.step();
   }
   const moved = readBack(weave);
-  return easing ? Infinity : moved;
+  return busy ? Infinity : moved;
+}
+
+// Pulling. To join strip ends that are apart, the ends are first drawn
+// together while everything else relaxes around them: every tie (a pair of
+// material points, see stripState.js joinTies) gets a rope joint, a limit on
+// how far apart its two points may be. All ropes start at the distance
+// their points are at and shorten together, in step, to `slack`. Rapier's
+// rope has a fixed length, so each rope is replaced every step while it
+// shortens. The ropes stay until endPull. The pull does not survive a
+// rebuild of the world, so the caller must not edit while it runs.
+//
+// `slack` should be about a strip thickness: the two strips that cross at
+// one end can be stacked the other way round from the two at the other end,
+// and then no shape brings both pairs of strips into exact contact.
+//
+// While it pulls, the weave moves with much less damping (PULL_DAMPING).
+// The usual damping is a drag against the world, which holds the middle of
+// a sheet back while its ends are drawn together, so the sheet crumples
+// into hairpin folds instead of rising into one arch. Measured rolling an
+// 8 x 3 sheet of hexagons end to end (three pairs, 15.6 apart): with the
+// usual damping the sharpest bend left between two plates was 13, 113 or
+// 117 degrees depending on the speed of the pull; with 0.02 it was 10 to 12
+// at every speed.
+const PULL_DAMPING = 0.02;
+
+// Guiding. Ropes only say how far apart two points may be, so by
+// themselves they leave the weave free to bring the ends together any way
+// it likes, and it likes bad ways: a long sheet folds into a figure of
+// eight, a narrow one arrives with a full twist in it (both measured; see
+// CLAUDE.md). So the pull starts with the ends held like two hands would
+// hold them. For each pair of ends, one strip's end plate at u and the
+// plate it has to meet at w are tied by a fixed joint whose frames are
+// moved every step, taking the w plate, as seen from the u plate, through
+// the rest of the turn it has to make (stripState.js joinGuides) while
+// drawing it in:
+// - its orientation turns at a steady rate about the guide's axis;
+// - the line from one end to the other turns at half that rate, and its
+//   length is the chord of a circular arc with the same material in it and
+//   that much turn: what the ends of a sheet do when it is rolled up evenly.
+// When the turn is a whole one about a chosen axis (a flat sheet rolling
+// up), that is exact for every point of the sheet, not just the far end:
+// a point x of the way along has made x of the turn and stands on the arc
+// that far round. So crossings along the way (the guide's stations) are
+// held to the u plate the same way. Without them a long row rolls up from
+// both ends, two tall arms standing on a flat middle, and the arms flop
+// over (a row of 16 hexagons came out folded into a figure of eight).
+// The guide stops GUIDE_STANDOFF short, because it knows the ends only as
+// rigid frames and they never match exactly; the ropes take over from
+// there, starting at whatever length they find.
+//
+// Pacing. A weave answers slowly: turn its ends faster than the bend can
+// travel inward and the ends fold over on themselves while the middle has
+// not moved (measured on a row of 10 hexagons: 47 degrees between
+// neighbouring plates halfway through an eight second pull, back to 14
+// within three seconds once the pull was held still). So the pull's clock
+// runs at full speed only while the sharpest bend in the weave stays under
+// a limit, slows as the bend goes over it, and all but stops PACE_BAND
+// beyond. The limit is what the weave started with, plus what the turn
+// asks for if it is shared evenly along the way, plus PACE_MARGIN.
+const GUIDE_STANDOFF = 0.4;
+const ROPE_FRAMES_AFTER_GUIDE = 60;
+const PACE_MARGIN = (12 * Math.PI) / 180;
+const PACE_BAND = (15 * Math.PI) / 180;
+const PACE_SLOWEST = 0.05;
+const GUIDE_PATIENCE = 240;
+
+// The sharpest bend between neighbouring plates of a strip, in radians.
+function sharpestBend(weave) {
+  let least = 1;
+  for (const bodies of weave.plates) {
+    let before = null;
+    for (const body of bodies) {
+      const y = rotate(body.rotation(), [0, 1, 0]);
+      if (before) least = Math.min(least, dot(before, y));
+      before = y;
+    }
+  }
+  return Math.acos(Math.max(-1, least));
+}
+
+const sinc = (x) => (Math.abs(x) < 1e-6 ? 1 : Math.sin(x) / x);
+
+function worldPoint(end) {
+  const t = end.body.translation();
+  const p = rotate(end.body.rotation(), [end.anchor.x, end.anchor.y, end.anchor.z]);
+  return [t.x + p[0], t.y + p[1], t.z + p[2]];
+}
+
+// `guides` (optional) are stripState.js joinGuides for the same pairs.
+export function startPull(weave, ties, slack, guides = []) {
+  const pull = { ties: [], guides: [], frame: 0, frames: 0, clock: 0, guideFrames: 0, ropeFrames: 0, roped: false, slack, bend0: 0, bendPerTurn: 0 };
+  let far = 0;
+  for (const tie of ties) {
+    const a = tiePoint(weave, tie.a);
+    const b = tiePoint(weave, tie.b);
+    if (a.body === b.body) continue;
+    const entry = { pair: tie.pair, a, b, start: 0, joint: null };
+    entry.start = tieGap(entry);
+    far = Math.max(far, entry.start);
+    pull.ties.push(entry);
+  }
+  let turnMost = 0;
+  let bendPerTurn = 0;
+  for (const guide of guides) {
+    const a = tiePoint(weave, guide.a);
+    const b = tiePoint(weave, guide.b);
+    if (a.body === b.body) continue;
+    const toA = quatConj(a.body.rotation()); // world to the u plate's frame
+    const local = (v) => {
+      const angle = Math.hypot(v[0], v[1], v[2]);
+      return { angle, axis: angle > 1e-9 ? rotate(toA, [v[0] / angle, v[1] / angle, v[2] / angle]) : [1, 0, 0] };
+    };
+    const from = worldPoint(a);
+    const chord = rotate(toA, sub(worldPoint(b), from));
+    const length = Math.hypot(chord[0], chord[1], chord[2]);
+    if (length < 1e-6) continue;
+    const turn = local(guide.turn);
+    const standoff = Math.min(GUIDE_STANDOFF, length);
+    turnMost = Math.max(turnMost, turn.angle);
+    // the turn shared evenly over the plates between the two ends
+    bendPerTurn = Math.max(bendPerTurn, (turn.angle * 2 * weave.halfLen[guide.a.strip][0]) / Math.max(length, 1));
+    if (!guide.stations) {
+      // an arc that has `theta` of its turn already
+      pull.guides.push({
+        a,
+        b,
+        relative: quatMul(toA, b.body.rotation()), // the w plate's orientation, seen from the u plate
+        turn,
+        joint: null,
+        theta: guide.theta,
+        chord: [chord[0] / length, chord[1] / length, chord[2] / length],
+        length,
+        standoff,
+      });
+      continue;
+    }
+    // a roll: the way across the axis, how long it is, and how much of the
+    // whole turn brings the ends to the standoff
+    const axis = rotate(a.body.rotation(), turn.axis); // in world space from here on
+    const reach = sub(worldPoint(b), from);
+    const across = sub(reach, [0, 1, 2].map((i) => axis[i] * dot(reach, axis)));
+    const span = Math.hypot(across[0], across[1], across[2]);
+    if (span < 1e-6) continue;
+    const along = [across[0] / span, across[1] / span, across[2] / span];
+    const angle = turn.angle * (1 - standoff / span);
+    // The plates held, in order along the way: u's, the stations', w's.
+    // Each is tied to the one before it, not all to u's: ten rigid ties
+    // from one small plate to plates far away are more than the solver can
+    // satisfy (measured: errors of over an edge length), a chain it can.
+    const way = (end) => dot(sub(worldPoint(end), from), along);
+    const held = [];
+    for (const station of guide.stations) {
+      const at = tiePoint(weave, station);
+      const x = way(at);
+      if (at.body === a.body || at.body === b.body || x < 0.05 * span || x > 0.95 * span) continue;
+      held.push({ end: at, x });
+    }
+    held.sort((p, q) => p.x - q.x);
+    // w's is tied to u's all the same, so that the ends arrive exactly;
+    // a chain alone lets its small errors add up on the way there
+    const start = { end: a, x: 0 };
+    let before = start;
+    for (const next of [...held, { end: b, x: span, last: true }]) {
+      if (next.last) before = start;
+      const toBefore = quatConj(before.end.body.rotation());
+      const offset = sub(worldPoint(next.end), worldPoint(before.end));
+      const x = next.x - before.x;
+      pull.guides.push({
+        a: before.end,
+        b: next.end,
+        relative: quatMul(toBefore, next.end.body.rotation()),
+        turn: { axis: rotate(toBefore, axis), angle: turn.angle },
+        joint: null,
+        roll: { part: x / span, x, rest: rotate(toBefore, sub(offset, [along[0] * x, along[1] * x, along[2] * x])), along: rotate(toBefore, along), span, angle },
+      });
+      before = next;
+    }
+  }
+  // about a second, plus three quarters of a second per edge length of the
+  // longest way to go, and never more than eight seconds
+  const frames = Math.round(Math.min(Math.max(60 + 45 * far, 60), 480));
+  if (pull.guides.length) {
+    pull.guideFrames = Math.max(frames, Math.round(60 + (120 * turnMost) / Math.PI));
+    pull.ropeFrames = ROPE_FRAMES_AFTER_GUIDE;
+  } else {
+    pull.ropeFrames = frames;
+    pull.roped = true;
+  }
+  pull.frames = pull.guideFrames + pull.ropeFrames;
+  pull.bend0 = sharpestBend(weave);
+  pull.bendPerTurn = bendPerTurn;
+  weave.pull = pull;
+  setDamping(weave, PULL_DAMPING);
+  return pull.ties.length;
+}
+
+// Where the pull stands: whether the ropes are down to their final length,
+// and the widest gap left, overall and per pair.
+export function pullProgress(weave) {
+  const pull = weave.pull;
+  if (!pull) return null;
+  const gapByPair = new Map();
+  let maxGap = 0;
+  for (const tie of pull.ties) {
+    const gap = tieGap(tie);
+    maxGap = Math.max(maxGap, gap);
+    gapByPair.set(tie.pair, Math.max(gapByPair.get(tie.pair) || 0, gap));
+  }
+  return { arrived: pull.clock >= pull.frames, frame: pull.clock, frames: pull.frames, maxGap, gapByPair };
+}
+
+// Take the ropes off and put the usual damping back.
+export function endPull(weave, params) {
+  if (!weave.pull) return;
+  for (const tie of weave.pull.ties) if (tie.joint) weave.world.removeImpulseJoint(tie.joint, true);
+  for (const guide of weave.pull.guides) if (guide.joint) weave.world.removeImpulseJoint(guide.joint, true);
+  weave.pull = null;
+  setDamping(weave, params.damping);
+}
+
+function setDamping(weave, fraction) {
+  const damp = dampingFor(fraction);
+  for (const bodies of weave.plates) {
+    for (const b of bodies) {
+      b.setLinearDamping(damp);
+      b.setAngularDamping(damp);
+    }
+  }
+}
+
+// The plate carrying material coordinate s of a strip, and the point's
+// place on it. A coordinate past the end of an open strip is held to the
+// end of its last plate.
+function tiePoint(weave, { strip, s }) {
+  const { j, f } = platePoint(weave.state, strip, s);
+  const along = Math.min(Math.max(f, -0.5), 0.5) * 2 * weave.halfLen[strip][j];
+  return { body: weave.plates[strip][j], anchor: { x: 0, y: along, z: 0 } };
+}
+
+function tieGap(tie) {
+  const p = worldPoint(tie.a);
+  const q = worldPoint(tie.b);
+  return Math.hypot(p[0] - q[0], p[1] - q[1], p[2] - q[2]);
+}
+
+function advancePull(weave) {
+  const pull = weave.pull;
+  if (pull.clock >= pull.frames) return; // ropes are at their final length; they just hold now
+  pull.frame++;
+  const smooth = (t) => t * t * (3 - 2 * t);
+  const world = weave.world;
+
+  // how fast the clock may run, given the sharpest bend allowed this far along
+  const pace = (done) => {
+    const over = sharpestBend(weave) - (pull.bend0 + pull.bendPerTurn * done + PACE_MARGIN);
+    return Math.min(Math.max(1 - over / PACE_BAND, PACE_SLOWEST), 1);
+  };
+
+  if (pull.clock < pull.guideFrames) {
+    // A guide the weave will not follow is let go of: when the clock has
+    // crawled for GUIDE_PATIENCE steps the guides come off and the ropes
+    // take over from wherever things are.
+    const speed = pace(smooth(pull.clock / pull.guideFrames));
+    pull.crawled = speed < 0.25 ? (pull.crawled || 0) + 1 : 0;
+    pull.clock = pull.crawled > GUIDE_PATIENCE ? pull.guideFrames : Math.min(pull.clock + speed, pull.guideFrames);
+    const k = smooth(pull.clock / pull.guideFrames);
+    for (const g of pull.guides) {
+      // the pose, in the u plate's frame, of the plate being guided: how
+      // far it has turned, and where its tie point is
+      let turned;
+      let offset;
+      if (g.roll) {
+        const { part, x, rest, along, span, angle } = g.roll;
+        const whole = angle * k; // of the far end
+        const mine = whole * part;
+        turned = quatAxisAngle(g.turn.axis, mine);
+        const side = cross(g.turn.axis, along);
+        // along the arc: radius span / whole, angle `mine` round it
+        const forward = Math.abs(whole) < 1e-6 ? x : (span / whole) * Math.sin(mine);
+        const up = Math.abs(whole) < 1e-6 ? 0 : (span / whole) * (1 - Math.cos(mine));
+        const carried = rotate(turned, rest);
+        offset = [0, 1, 2].map((i) => forward * along[i] + up * side[i] + carried[i]);
+      } else {
+        turned = quatAxisAngle(g.turn.axis, g.turn.angle * k);
+        const theta = g.theta + (2 * Math.PI - g.theta) * k;
+        const whole = sinc(g.theta / 2);
+        const arc = whole > 0.05 ? sinc(theta / 2) / whole : 1 - k; // chord now over chord at the start
+        const length = g.standoff + arc * (g.length - g.standoff);
+        const along = rotate(quatAxisAngle(g.turn.axis, (g.turn.angle * k) / 2), g.chord);
+        offset = [length * along[0], length * along[1], length * along[2]];
+      }
+      const anchor = { x: g.a.anchor.x + offset[0], y: g.a.anchor.y + offset[1], z: g.a.anchor.z + offset[2] };
+      if (g.joint) world.removeImpulseJoint(g.joint, true);
+      g.joint = world.createImpulseJoint(RAPIER.JointData.fixed(anchor, { x: 0, y: 0, z: 0, w: 1 }, g.b.anchor, quatConj(quatMul(turned, g.relative))), g.a.body, g.b.body, true);
+    }
+    return;
+  }
+
+  if (!pull.roped) {
+    // hand over: the guides come off, the ropes start from where things are
+    for (const g of pull.guides) {
+      if (g.joint) world.removeImpulseJoint(g.joint, true);
+      g.joint = null;
+    }
+    // and take as long as what is left needs (about a second, plus three
+    // quarters of a second per edge length; a guide that was let go of may
+    // have left a long way)
+    let left = 0;
+    for (const tie of pull.ties) {
+      tie.start = tieGap(tie);
+      left = Math.max(left, tie.start);
+    }
+    pull.ropeFrames = Math.round(Math.min(Math.max(60 + 45 * left, ROPE_FRAMES_AFTER_GUIDE), 480));
+    pull.frames = pull.guideFrames + pull.ropeFrames;
+    pull.roped = true;
+  }
+  pull.clock = Math.min(pull.clock + pace(1), pull.frames);
+  const k = smooth((pull.clock - pull.guideFrames) / pull.ropeFrames);
+  for (const tie of pull.ties) {
+    const length = pull.slack + Math.max(tie.start - pull.slack, 0) * (1 - k);
+    if (tie.joint) world.removeImpulseJoint(tie.joint, true);
+    tie.joint = world.createImpulseJoint(RAPIER.JointData.rope(length, tie.a.anchor, tie.b.anchor), tie.a.body, tie.b.body, true);
+  }
 }
 
 // Easing. A state fresh from an edit breaks the hard constraints wherever
