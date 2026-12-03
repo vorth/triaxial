@@ -41,6 +41,15 @@ export const DEFAULT_RAPIER_PARAMS = {
 };
 
 const DT = 1 / 60;
+
+// Easing new material in: plates on newly generated material (and a couple
+// of their neighbours along the strip) start heavily damped, fading to the
+// normal damping over EASE_FRAMES, so an edit settles instead of snapping.
+// New spans start out bent, pre-loaded against the straight, flat rest shape
+// of the curl and twist springs, and slightly off their joints.
+const EASE_FRAMES = 60;
+const EASE_DAMPING = 0.9;
+const EASE_REACH = 2;
 const PLATE_MASS = 1;
 
 let ready = null;
@@ -160,7 +169,7 @@ export function createWeave(model, state, params, stripParams) {
   const world = new RAPIER.World({ x: 0, y: 0, z: 0 });
   world.timestep = DT;
   world.numSolverIterations = params.iterations;
-  const weave = { world, model, state, plates: [], springJoints: [] };
+  const weave = { world, model, state, plates: [], springJoints: [], easing: [], age: 0 };
 
   const damp = dampingFor(params.damping);
   const W = stripParams.width;
@@ -188,6 +197,26 @@ export function createWeave(model, state, params, stripParams) {
       bodies.push(world.createRigidBody(desc));
     }
     weave.plates.push(bodies);
+
+    // plates touching fresh material, plus EASE_REACH neighbours each way
+    if (state.fresh) {
+      const eased = new Set();
+      for (let j = 0; j < segs; j++) {
+        const a = st.nodeOffset + j;
+        const b = st.nodeOffset + ((j + 1) % st.nodeCount);
+        if (!state.fresh[a] && !state.fresh[b]) continue;
+        for (let d = -EASE_REACH; d <= EASE_REACH; d++) {
+          const k = st.closed ? (j + d + segs) % segs : j + d;
+          if (k >= 0 && k < segs) eased.add(k);
+        }
+      }
+      const easeDamp = dampingFor(Math.max(EASE_DAMPING, params.damping));
+      for (const k of eased) {
+        bodies[k].setLinearDamping(easeDamp);
+        bodies[k].setAngularDamping(easeDamp);
+        weave.easing.push(bodies[k]);
+      }
+    }
   }
 
   // strip joints: no stretch, no swerve; curl and twist springs
@@ -265,6 +294,16 @@ export function setWeaveParams(weave, params) {
 // weave has settled. (Plate velocities are no use for that: they keep a
 // floor of solver jitter long after the shape has stopped changing.)
 export function stepWeave(weave, params) {
+  if (weave.age < EASE_FRAMES && weave.easing.length) {
+    weave.age++;
+    const t = weave.age / EASE_FRAMES;
+    const start = Math.max(EASE_DAMPING, params.damping);
+    const damp = dampingFor(start + (params.damping - start) * t);
+    for (const b of weave.easing) {
+      b.setLinearDamping(damp);
+      b.setAngularDamping(damp);
+    }
+  }
   for (let k = 0; k < params.stepsPerFrame; k++) weave.world.step();
   return readBack(weave);
 }

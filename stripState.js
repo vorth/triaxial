@@ -212,6 +212,7 @@ export function reconcileStripState(oldModel, oldState, newModel, seeded, params
     arc: new Float64Array(total),
     passS: new Float64Array(2 * newModel.crossingCount),
     contactSign: contactSigns(newModel, derived),
+    fresh: new Uint8Array(total), // 1 for nodes on newly generated material (eased in by rapierWeave)
   };
 
   let offset = 0;
@@ -240,6 +241,7 @@ export function reconcileStripState(oldModel, oldState, newModel, seeded, params
       const src = p.src(q);
       const x = stripPointAt(p.source, p.strip, src);
       const xp = p.old ? stripPointAt(p.source, p.strip, src, p.source.prev) : x;
+      if (!p.old) state.fresh[offset + k] = 1;
       state.position.set(x, 3 * (offset + k));
       state.prev.set(xp, 3 * (offset + k));
     }

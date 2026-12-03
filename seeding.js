@@ -28,10 +28,17 @@ export function seedPlacementPositions(knownPts, midCount, apexCount) {
   let B = loopPts[loopPts.length - 2];
   let C = loopPts[loopPts.length - 1];
   for (let i = 0; i < midCount; i++) {
+    // Chord A->D parallel to B->C, at the length it has in a regular
+    // polygon with unit edges (R(n)), not scaled by |C - B|: the chain may
+    // be stretched or squeezed, and new strip material between crossings is
+    // always one unit long, so seeding at unit scale keeps the new strips
+    // from starting stretched or compressed.
+    const bc = Math.hypot(C.x - B.x, C.y - B.y, C.z - B.z) || 1;
+    const k = ratio / bc;
     const D = {
-      x: A.x + ratio * (C.x - B.x),
-      y: A.y + ratio * (C.y - B.y),
-      z: A.z + ratio * (C.z - B.z),
+      x: A.x + k * (C.x - B.x),
+      y: A.y + k * (C.y - B.y),
+      z: A.z + k * (C.z - B.z),
     };
     mid.push(D);
     loopPts.push(D);
@@ -84,9 +91,10 @@ export function seedPlacementPositions(knownPts, midCount, apexCount) {
     dx /= dlen;
     dy /= dlen;
     dz /= dlen;
-    // equilateral-triangle apex height for the actual base edge length
+    // apex height that gives both new legs unit length (new strip material
+    // is one unit per span); equilateral when the base is a unit edge
     const edgeLen = Math.hypot(pb.x - pa.x, pb.y - pa.y, pb.z - pa.z) || 1;
-    const height = (edgeLen * Math.sqrt(3)) / 2;
+    const height = Math.sqrt(Math.max(1 - (edgeLen / 2) ** 2, 0.01));
     const foldSign = i % 2 === 0 ? -1 : 1;
     apex.push({
       x: mx + dx * height + foldSign * jitter * nx,
