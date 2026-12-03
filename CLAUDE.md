@@ -20,9 +20,18 @@ and toolbar sit in its default slot, help in `slot="info"`, solver tuning in
 Where the browser has no `showSaveFilePicker` (Safari, Firefox),
 design-app saves by downloading under the document's current name without
 asking, so Save as could not name a file. `main.js` supplies a small
-`showSaveFilePicker` of its own for those browsers (a name prompt, then a
+`showSaveFilePicker` of its own for those browsers (a name dialog, then a
 download under that name); browsers with the real one are untouched. It
-can go if design-app gets a name prompt itself.
+can go if design-app gets a name prompt itself. The dialog is a `<dialog>`
+of the page's own (`askFileName`, `.name-dialog` in `style.css`), not
+`prompt()`, so that the download starts from a click (seen by the user
+in Safari set to ask where each download goes: after a `prompt()` the
+file was saved with no question about where, with the dialog Safari asks
+again; automated tests of this ran only in headless Chrome). In these
+browsers every save is a download: plain Save cannot write back to the
+file, it downloads again under the same name, and whether the browser then
+asks where to put it is the browser's own setting. Only Chrome and Edge
+save in place.
 
 Document = `{ version: 1, graph: WeaveGraph.toJSON(), sigma, positions }`,
 positions being every graph vertex's `crossingPosition` (the graph's

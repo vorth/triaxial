@@ -163,3 +163,39 @@ html, body {
   background: rgba(255,255,255,0.16);
   color: #fff;
 }
+
+/* asking for a file name (Save as, in browsers without a save picker) */
+.name-dialog {
+  border: 1px solid rgba(255,255,255,0.12);
+  border-radius: 12px;
+  background: #1f2126;
+  color: #e6e8ec;
+  padding: 18px 20px 16px;
+  min-inline-size: 320px;
+  font: 14px/1.4 system-ui, sans-serif;
+}
+.name-dialog::backdrop { background: rgba(0,0,0,0.45); }
+.name-dialog label { display: block; font-weight: 600; }
+.name-dialog .name-row { display: flex; align-items: baseline; gap: 6px; margin-top: 10px; font-weight: 400; }
+.name-dialog input {
+  flex: 1;
+  min-inline-size: 0;
+  padding: 7px 9px;
+  border-radius: 7px;
+  border: 1px solid rgba(255,255,255,0.18);
+  background: #14151a;
+  color: inherit;
+  font: inherit;
+}
+.name-dialog .name-row span { color: #9aa0aa; }
+.name-dialog .name-buttons { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+.name-dialog button {
+  padding: 6px 14px;
+  border-radius: 7px;
+  border: 1px solid rgba(255,255,255,0.14);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.name-dialog button.primary { background: #4c8dff; border-color: #4c8dff; color: #fff; font-weight: 600; }

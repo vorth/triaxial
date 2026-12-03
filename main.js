@@ -843,7 +843,7 @@ function deleteAt(vertexId) {
 renderer.domElement.addEventListener("pointerdown", onPointerDown);
 renderer.domElement.addEventListener("pointerup", onPointerUp);
 window.addEventListener("keydown", (e) => {
-  if (currentMode.type !== "join" || e.target.closest?.("input, textarea, select")) return;
+  if (currentMode.type !== "join" || e.target.closest?.("input, textarea, select, dialog")) return;
   if (e.key === "Enter") startJoin();
   else if (e.key === "Escape") {
     if (joining) cancelJoin("Join cancelled. Nothing was changed.");
@@ -926,19 +926,73 @@ tuningReset.addEventListener("click", () => {
 // Save as, where the browser has no file picker to save with (Safari,
 // Firefox). <design-app> then falls back to downloading the document under
 // the name it already has, "untitled.weave.json" for a new one, without
-// asking: nothing can be saved under a name of the user's choosing, and
-// Safari numbers each further copy (-2, -3). <design-app> does use
-// showSaveFilePicker when there is one, so a small one is supplied here:
-// it asks for the name, and hands back just enough of a file handle to
-// write to, which downloads the text under that name. Where the file lands
-// is up to the browser (its downloads folder, or wherever it is set to ask).
-// Browsers with the real picker (Chrome, Edge) are left alone. If
-// <design-app> grows a name prompt of its own, this can go.
+// asking: nothing can be saved under a name of the user's choosing unless
+// the browser itself is set to ask where each download goes. <design-app>
+// does use showSaveFilePicker when there is one, so a small one is supplied
+// here: it asks for the name, and hands back just enough of a file handle
+// to write to, which downloads the text under that name. Where the file
+// lands is up to the browser (its downloads folder, or its own panel if it
+// is set to ask). Browsers with the real picker (Chrome, Edge) are left
+// alone. If <design-app> grows a name prompt of its own, this can go.
+//
+// The name is asked for in a dialog of the page's own, not with prompt():
+// the download then starts from the click on its Save button, like any
+// download the user starts. After a prompt(), Safari set to ask where each
+// download goes saved without asking; with this dialog it asks again
+// (both seen in Safari by the user, not in a test here).
 const DOCUMENT_SUFFIX = ".weave.json";
+
+function askFileName(suggested) {
+  return new Promise((resolve) => {
+    const dialog = document.createElement("dialog");
+    dialog.className = "name-dialog";
+    const form = document.createElement("form");
+    form.method = "dialog";
+    const label = document.createElement("label");
+    label.textContent = "Save as";
+    const input = document.createElement("input");
+    input.type = "text";
+    input.value = suggested;
+    input.spellcheck = false;
+    input.autocomplete = "off";
+    input.required = true;
+    const suffix = document.createElement("span");
+    suffix.textContent = DOCUMENT_SUFFIX;
+    const row = document.createElement("div");
+    row.className = "name-row";
+    row.append(input, suffix);
+    const buttons = document.createElement("div");
+    buttons.className = "name-buttons";
+    const cancel = document.createElement("button");
+    cancel.type = "button";
+    cancel.textContent = "Cancel";
+    const save = document.createElement("button");
+    save.type = "submit";
+    save.textContent = "Save";
+    save.className = "primary";
+    buttons.append(cancel, save);
+    label.append(row);
+    form.append(label, buttons);
+    dialog.append(form);
+    let answer = null;
+    form.addEventListener("submit", () => {
+      answer = input.value;
+    });
+    cancel.addEventListener("click", () => dialog.close());
+    dialog.addEventListener("close", () => {
+      dialog.remove();
+      resolve(answer);
+    });
+    document.body.append(dialog);
+    dialog.showModal();
+    input.select();
+  });
+}
+
 if (!("showSaveFilePicker" in globalThis)) {
   globalThis.showSaveFilePicker = async ({ suggestedName = `untitled${DOCUMENT_SUFFIX}` } = {}) => {
     const shown = suggestedName.endsWith(DOCUMENT_SUFFIX) ? suggestedName.slice(0, -DOCUMENT_SUFFIX.length) : suggestedName;
-    const typed = prompt("Save as (the file goes to your downloads folder):", shown);
+    const typed = await askFileName(shown);
     if (typed === null || !typed.trim()) throw new DOMException("Save cancelled", "AbortError");
     // a name, not a path, with the document suffix once
     let name = typed.trim().replace(/[\\/:*?"<>|]+/g, "-");
