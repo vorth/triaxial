@@ -123,6 +123,38 @@ the closing placement the app can build closed polyhedral weaves: triangle,
 three squares, triangle is the triangular prism, the smallest design that is
 a single strip (18 spans through 9 crossings, each crossed twice).
 
+### Look
+
+Colours were tuned for a calmer, paper-craft look (the user asked for it to
+be "more artistic and easy for human eyes"):
+- Strips take colours from `STRIP_PALETTE` in `strips.js`: twelve muted
+  sRGB colours (terracotta, teal, ochre, ...) ordered so consecutive colour
+  indices contrast; past twelve it cycles a shade lighter, then darker.
+  `stripColorRGB` converts to linear, since vertex colours are linear.
+- The canvas is transparent (`alpha: true`, `scene.background = null`)
+  over a radial gradient on `#viewport` in `style.css`.
+- Light is a warm/cool hemisphere light plus some ambient (without it the
+  faces turned away went near black), a warm key light (`dirLight`) and a
+  cool fill; ACES filmic tone mapping at exposure 1.15; strips matte
+  (roughness 0.78).
+- Markers are smaller, slightly see-through pearls (`marker()` in
+  `main.js`), each mode's hue toned to sit with the palette. The Delete
+  marker glows pale red so it stands apart from the coral strips. The Join
+  pair colours still follow `JOIN_PAIR_COLOR_NAMES`.
+
+### Stats box
+
+`showStats()` in `main.js` (called at the end of `rebuildStrips`, so after
+every edit, undo, redo and file open) fills `#stats`, lower left: cells by
+number of sides, strips by number of spans (`edgeKeys.length`; closed
+strips marked "loop"), the total spans, free strip ends and, when there is
+more than one, pieces. Spans count edges, not length: a resized cell's
+edges are longer or shorter than 1. The user asked for it to make cut lists
+(strip length = spans x edge length + an allowance at each end) and to
+spot broken symmetry: a design meant to be three-fold symmetric showed
+11, 12, 1, 1, 11 strips of 5, 6, 7, 8, 10 spans where a closing hexagon had
+been joined one end over on one of its three octagons.
+
 ### Deleting a cell
 
 Delete mode shows a marker in every cell; a click removes that cell,

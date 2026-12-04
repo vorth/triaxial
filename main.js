@@ -16,18 +16,30 @@ await Promise.all([customElements.whenDefined("design-app"), initRapier()]);
 const container = document.getElementById("viewport");
 
 const scene = new THREE.Scene();
-scene.background = new THREE.Color(0x14161a);
+scene.background = null; // the page's gradient shows through (style.css #viewport)
 
 const camera = new THREE.PerspectiveCamera(50, 1, 0.01, 1000);
 camera.position.set(0, 0, 8);
 
 // preserveDrawingBuffer: frames are drawn only on demand, so the browser
 // must be able to repaint the canvas from the last one.
-const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, preserveDrawingBuffer: true });
+renderer.setClearColor(0x000000, 0);
+// gentle highlights: filmic tone mapping keeps lit faces from washing out
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.15;
 renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
 container.appendChild(renderer.domElement);
 
-scene.add(new THREE.AmbientLight(0xffffff, 1.0));
+// Light: a warm sky and a cool ground (hemisphere), a soft key light from
+// the upper right (dirLight, below) and a dim cool fill from the left, so
+// the ribbons read as paper with gentle shading rather than flat colour,
+// with enough ambient that faces turned away stay their own colour.
+scene.add(new THREE.HemisphereLight(0xfff4e6, 0x8a93a8, 1.0));
+scene.add(new THREE.AmbientLight(0xffffff, 0.45)); // no face goes muddy
+const fillLight = new THREE.DirectionalLight(0xc9d8ff, 0.35);
+fillLight.position.set(-4, -1, 2);
+scene.add(fillLight);
 
 // ---------------------------------------------------------------------------
 // On-demand rendering. Frames run only while something is changing: the
@@ -153,7 +165,7 @@ let weave = null; // Rapier world built from stripModel + stripState
 let ribbonLayout = null;
 const ribbonMaterial = new THREE.MeshStandardMaterial({
   vertexColors: true,
-  roughness: 0.55,
+  roughness: 0.78, // matte, like cardstock
   metalness: 0.0,
   side: THREE.DoubleSide,
 });
@@ -178,6 +190,40 @@ function rebuildStrips(seeded, fromScratch = false, sigma, formerIds = null) {
   rebuildRibbonBuffers();
   geometryDirty = true;
   unsettle();
+  showStats();
+}
+
+// The stats box: how many cells of each shape, and how many strips of each
+// length, counted in spans (crossing to crossing; one span is one edge
+// length, or a resized cell's edge length). What a cut list needs.
+const statsBox = document.getElementById("stats");
+function showStats() {
+  const cells = new Map();
+  for (const p of graph.polygons.values()) cells.set(p.verts.length, (cells.get(p.verts.length) || 0) + 1);
+  const strips = new Map(); // "5" or "5 loop" -> count
+  let spans = 0;
+  for (const s of stripModel.strips) {
+    const n = s.edgeKeys.length;
+    spans += n;
+    const key = s.closed ? `${n} loop` : `${n}`;
+    strips.set(key, (strips.get(key) || 0) + 1);
+  }
+  const cellText = [...cells]
+    .sort((a, b) => a[0] - b[0])
+    .map(([n, k]) => `${k} ${polygonName(n)}${k === 1 ? "" : "s"}`)
+    .join(" · ");
+  const stripText = [...strips]
+    .sort((a, b) => parseInt(a[0], 10) - parseInt(b[0], 10) || a[0].localeCompare(b[0]))
+    .map(([key, k]) => `${k} × ${key}`)
+    .join(" · ");
+  const pieces = new Set(graph.pieces().values()).size;
+  const ends = graph.apexVertices().length;
+  const row = (label, total, detail) =>
+    `<div class="stats-row"><span class="stats-label">${label}</span><span class="stats-total">${total}</span><span class="stats-detail">${detail}</span></div>`;
+  statsBox.innerHTML =
+    row("Cells", graph.polygons.size, cellText) +
+    row("Strips", stripModel.strips.length, stripText ? `${stripText} spans` : "") +
+    row("Spans", spans, [`${ends} free end${ends === 1 ? "" : "s"}`, pieces > 1 ? `${pieces} pieces` : ""].filter(Boolean).join(" · "));
 }
 
 // Ribbon buffers depend on node counts, which change only on edits.
@@ -313,20 +359,25 @@ let currentMode = { type: "place", n: 6 };
 // itself is shown only through the woven strips
 // ---------------------------------------------------------------------------
 
-const targetGeometry = new THREE.SphereGeometry(0.164, 16, 12);
-const targetMaterial = new THREE.MeshStandardMaterial({ color: 0xffffff, emissive: 0xffffff, emissiveIntensity: 0.5, roughness: 0.4 });
-const targetMaterialHover = new THREE.MeshStandardMaterial({ color: 0xffd24c, emissive: 0x6b4a1a, roughness: 0.4 });
-const deleteTargetMaterial = new THREE.MeshStandardMaterial({ color: 0xff5c5c, emissive: 0x6b1a1a, roughness: 0.4 });
-const punchTargetMaterial = new THREE.MeshStandardMaterial({ color: 0x5cc8ff, emissive: 0x1a4a6b, roughness: 0.4 });
-const growTargetMaterial = new THREE.MeshStandardMaterial({ color: 0x6fdc8c, emissive: 0x1a5a2c, roughness: 0.4 });
-const shrinkTargetMaterial = new THREE.MeshStandardMaterial({ color: 0xffa94d, emissive: 0x6b3d0f, roughness: 0.4 });
-const joinTargetMaterial = new THREE.MeshStandardMaterial({ color: 0xb9a3ff, emissive: 0x3a2a7a, roughness: 0.4 });
-// one colour per chosen pair of strip ends, cycling
-const JOIN_PAIR_COLORS = [0xffd24c, 0x5cc8ff, 0xff7ab8, 0x6fdc8c, 0xffa94d, 0xffffff];
+// Markers: soft pearl beads rather than glowing white balls, a little smaller
+// and slightly see-through, so they mark the spots without glaring over the
+// strips. Each mode keeps its own hue, toned to sit with the strip palette.
+const targetGeometry = new THREE.SphereGeometry(0.13, 20, 14);
+const marker = (color, emissive, emissiveIntensity = 0.35) =>
+  new THREE.MeshStandardMaterial({ color, emissive, emissiveIntensity, roughness: 0.45, transparent: true, opacity: 0.88 });
+const targetMaterial = marker(0xf4efe6, 0xf4efe6, 0.22);
+const targetMaterialHover = marker(0xf2cc6b, 0x8a6a1e, 0.6);
+const deleteTargetMaterial = marker(0xff9a9a, 0xb3283a, 0.55); // glows, so it stands apart from the coral strips
+const punchTargetMaterial = marker(0x7fb7d9, 0x1f4a66);
+const growTargetMaterial = marker(0x8fc29a, 0x24553a);
+const shrinkTargetMaterial = marker(0xe8a05c, 0x6b4217);
+const joinTargetMaterial = marker(0xb7a6e0, 0x3d3270);
+// one colour per chosen pair of strip ends, cycling (names below must match)
+const JOIN_PAIR_COLORS = [0xf2cc6b, 0x7fb7d9, 0xe59bb8, 0x8fc29a, 0xe8a05c, 0xf4efe6];
 const JOIN_PAIR_COLOR_NAMES = ["yellow", "blue", "pink", "green", "orange", "white"];
 const pairName = (i) => JOIN_PAIR_COLOR_NAMES[i % JOIN_PAIR_COLOR_NAMES.length];
 
-const dirLight = new THREE.DirectionalLight(0xffffff, 0.6);
+const dirLight = new THREE.DirectionalLight(0xfff1dc, 0.9);
 dirLight.position.set(2, 3, 4);
 scene.add(dirLight);
 
@@ -357,8 +408,8 @@ function rebuildTargets() {
         mat.emissive.setHex(JOIN_PAIR_COLORS[pair % JOIN_PAIR_COLORS.length]);
         mat.emissiveIntensity = 0.35;
       } else if (v === joinPick) {
-        mat.color.setHex(0xffffff);
-        mat.emissive.setHex(0xffffff);
+        mat.color.setHex(0xf4efe6);
+        mat.emissive.setHex(0xf4efe6);
         mat.emissiveIntensity = 0.6;
       }
       const mesh = new THREE.Mesh(targetGeometry, mat);

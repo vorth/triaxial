@@ -561,21 +561,32 @@ export function deriveStripState(model, positions, params, state) {
 // 3. Ribbon mesh (render only)
 // ---------------------------------------------------------------------------
 
-// Golden-angle hue per color index, as linear-ish RGB in [0,1].
+// Strip colours: a fixed palette of muted, paper-like colours, ordered so
+// that consecutive colour indices (strips made one after another, often
+// side by side) differ strongly in hue and value. Past the end of the
+// palette it cycles, each round a shade lighter or darker, so strips that
+// share a hue still tell apart. Hex values are sRGB; vertex colours are
+// linear, hence the conversion.
+const STRIP_PALETTE = [
+  0xc8664b, // terracotta
+  0x3e8e8a, // teal
+  0xd9a441, // ochre
+  0x5a6fa8, // dusty indigo
+  0x8daa7b, // sage
+  0x8e5a86, // plum
+  0xe08a6e, // coral
+  0x6f94b8, // slate blue
+  0x9a9a4e, // olive
+  0xc77f93, // rose
+  0x4f7f65, // pine
+  0xc9b58c, // sand
+];
+const toLinear = (c) => (c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4));
 export function stripColorRGB(index) {
-  const h = (index * 0.61803398875 + 0.08) % 1;
-  const s = 0.65;
-  const l = 0.55;
-  const q = l < 0.5 ? l * (1 + s) : l + s - l * s;
-  const p = 2 * l - q;
-  const hue = (t) => {
-    t = (t + 1) % 1;
-    if (t < 1 / 6) return p + (q - p) * 6 * t;
-    if (t < 1 / 2) return q;
-    if (t < 2 / 3) return p + (q - p) * (2 / 3 - t) * 6;
-    return p;
-  };
-  return [hue(h + 1 / 3), hue(h), hue(h - 1 / 3)];
+  const hex = STRIP_PALETTE[index % STRIP_PALETTE.length];
+  const round = Math.floor(index / STRIP_PALETTE.length) % 3; // 0 as is, 1 lighter, 2 darker
+  const shade = (c) => (round === 1 ? c + (1 - c) * 0.14 : round === 2 ? c * 0.84 : c);
+  return [(hex >> 16) & 255, (hex >> 8) & 255, hex & 255].map((v) => toLinear(shade(v / 255)));
 }
 
 // Box cross-section, 8 mesh vertices per ring (each of the 4 sides gets its
