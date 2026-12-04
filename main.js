@@ -4,6 +4,7 @@ import { WeaveGraph } from "./weaveGraph.js";
 import { DEFAULT_STRIP_PARAMS, buildStripModel, createRibbonLayout, writeRibbonMesh, crossingPosition } from "./strips.js";
 import { seedPlacementPositions } from "./seeding.js";
 import { reconcileStripState, punchStripState, joinTies, joinGuides, bringPieces } from "./stripState.js";
+import { DEFAULT_CUT_SETTINGS, cutList, groupCutList, layoutSheets, sheetSVG, mapPDF, cuttingLengthMM, modelWidths, maxWidthMM } from "./cutSheets.js";
 import { DEFAULT_RAPIER_PARAMS, initRapier, createWeave, setWeaveParams, stepWeave, disposeWeave, startPull, pullProgress, endPull } from "./rapierWeave.js";
 
 // ---------------------------------------------------------------------------
@@ -1081,11 +1082,159 @@ if (!("showSaveFilePicker" in globalThis)) {
   };
 }
 
+// ---------------------------------------------------------------------------
+// Cut sheets: the strips as pieces to cut out of card (see cutSheets.js).
+// A dialog takes the sizes, shows the cut list and how it packs, and offers
+// one SVG cut file per sheet and a PDF map with every piece labelled. Each
+// file downloads from a click of its own, so a browser that asks where to
+// save does ask. Settings are a preference, kept in localStorage.
+// ---------------------------------------------------------------------------
+
+const CUT_SETTINGS_KEY = "triaxial.cutSheets";
+
+function loadCutSettings() {
+  const settings = { ...DEFAULT_CUT_SETTINGS };
+  try {
+    const raw = JSON.parse(localStorage.getItem(CUT_SETTINGS_KEY) || "{}");
+    for (const key of Object.keys(settings)) {
+      if (typeof raw[key] === typeof settings[key] && (typeof raw[key] !== "number" || Number.isFinite(raw[key]))) settings[key] = raw[key];
+    }
+  } catch {}
+  return settings;
+}
+
+function downloadFile(name, text, type) {
+  const url = URL.createObjectURL(new Blob([text], { type }));
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+}
+
+const mmText = (mm) => (mm >= 1000 ? `${(mm / 1000).toFixed(2)} m` : `${Math.round(mm)} mm`);
+const inText = (mm) => `${(mm / 25.4).toFixed(1)} in`;
+
+function openCutSheets() {
+  const settings = loadCutSettings();
+  const list = cutList(stripModel);
+  const points = [...graph.vertices.keys()].map((v) => {
+    const p = crossingPosition(stripModel, stripState, v);
+    return [p.x, p.y, p.z];
+  });
+  const { widest, narrowest } = modelWidths(points); // in spans
+
+  const dialog = document.createElement("dialog");
+  dialog.className = "cut-dialog";
+  dialog.innerHTML = `
+    <form method="dialog">
+      <h2>Cut sheets</h2>
+      <p class="cut-model"></p>
+      <div class="cut-grid">
+        <label>Span length <span><input name="spanMM" type="number" min="1" step="0.1"> mm</span></label>
+        <label>or fit widest to <span><input name="fitIn" type="number" min="0.5" step="0.1"> in</span></label>
+        <label>Strip width <span><input name="widthMM" type="number" min="0.5" step="0.5"> mm</span></label>
+        <label>Extra at each end <span><input name="endMM" type="number" min="0" step="1"> mm</span></label>
+        <label class="cut-check"><input name="holes" type="checkbox"> Holes at the crossings <span><input name="holeMM" type="number" min="0.5" step="0.5"> mm</span></label>
+        <label>Sheet <span><input name="sheetIn" type="number" min="2" step="0.5"> in square</span></label>
+        <label>Margin <span><input name="marginIn" type="number" min="0" step="0.125"> in</span></label>
+        <label class="cut-check"><input name="spares" type="checkbox"> Fill leftover room with spares</label>
+      </div>
+      <p class="cut-warning" hidden></p>
+      <table class="cut-list"><thead><tr><th>Spans</th><th>Cut length</th><th>Strips</th></tr></thead><tbody></tbody></table>
+      <p class="cut-summary"></p>
+      <div class="cut-files"></div>
+      <div class="cut-buttons"><button type="submit">Close</button></div>
+    </form>`;
+  const form = dialog.querySelector("form");
+  const field = (name) => form.elements.namedItem(name);
+  for (const key of Object.keys(settings)) {
+    const input = field(key);
+    if (input.type === "checkbox") input.checked = settings[key];
+    else input.value = settings[key];
+  }
+  field("fitIn").value = ((widest * settings.spanMM) / 25.4).toFixed(1);
+
+  const update = (from) => {
+    for (const key of Object.keys(settings)) {
+      const input = field(key);
+      if (input.type === "checkbox") settings[key] = input.checked;
+      else if (Number.isFinite(input.valueAsNumber) && input.valueAsNumber >= 0) settings[key] = input.valueAsNumber;
+    }
+    if (from === "fitIn" && field("fitIn").valueAsNumber > 0 && widest > 0) {
+      settings.spanMM = Math.round(((field("fitIn").valueAsNumber * 25.4) / widest) * 10) / 10;
+      field("spanMM").value = settings.spanMM;
+    } else if (from !== "fitIn") {
+      field("fitIn").value = ((widest * settings.spanMM) / 25.4).toFixed(1);
+    }
+    field("holeMM").disabled = !settings.holes;
+    try {
+      localStorage.setItem(CUT_SETTINGS_KEY, JSON.stringify(settings));
+    } catch {}
+
+    const [lo, hi] = [narrowest * settings.spanMM, widest * settings.spanMM];
+    dialog.querySelector(".cut-model").textContent =
+      `The model is ${narrowest.toFixed(1)} to ${widest.toFixed(1)} spans across, narrowest to widest: ` +
+      `${(lo / 25.4).toFixed(1)} to ${(hi / 25.4).toFixed(1)} in (${Math.round(lo / 10)} to ${Math.round(hi / 10)} cm) at this span length.`;
+
+    const warnings = [];
+    if (settings.widthMM > maxWidthMM(settings.spanMM)) warnings.push(`Strips wider than ${maxWidthMM(settings.spanMM).toFixed(1)} mm cannot lie flat at this span length.`);
+    if (settings.holes && settings.holeMM >= settings.widthMM) warnings.push("The holes are as wide as the strips.");
+    if (settings.holes && settings.endMM < settings.widthMM * 0.87) warnings.push(`With holes, give each end at least ${Math.ceil(settings.widthMM * 0.87)} mm so the crossing strips overlap fully.`);
+
+    const rows = groupCutList(list, settings);
+    dialog.querySelector(".cut-list tbody").innerHTML = rows
+      .map((g) => `<tr><td>${g.spans}${g.closed ? " loop" : ""}${Math.abs(g.units - g.spans) > 1e-6 ? ` (${g.units.toFixed(2)})` : ""}</td><td>${Math.round(g.cutMM)} mm</td><td>${g.count}</td></tr>`)
+      .join("");
+
+    const layout = layoutSheets(list, settings);
+    if (layout.tooLong.length) {
+      warnings.push(`${layout.tooLong.length} strip${layout.tooLong.length === 1 ? " is" : "s are"} longer than the sheet's diagonal (${Math.round(layout.usable * Math.SQRT2)} mm) and left out. Shorten the span length or use a bigger sheet.`);
+    }
+    const warning = dialog.querySelector(".cut-warning");
+    warning.hidden = !warnings.length;
+    warning.textContent = warnings.join(" ");
+
+    const woven = list.reduce((sum, s) => sum + s.units * settings.spanMM, 0);
+    const spares = layout.sheets.reduce((n, s) => n + s.pieces.filter((p) => p.spare).length, 0);
+    dialog.querySelector(".cut-summary").textContent =
+      `${list.length} strips, ${mmText(woven + 2 * settings.endMM * list.length)} of strip in all, on ${layout.sheets.length} sheet${layout.sheets.length === 1 ? "" : "s"}` +
+      (layout.sheets.length ? ` (${layout.sheets.map((s) => `${s.pieces.length} strips, ${mmText(cuttingLengthMM(s))} of cutting`).join("; ")})` : "") +
+      (spares ? `, with ${spares} spare${spares === 1 ? "" : "s"}` : "") + ".";
+
+    const files = dialog.querySelector(".cut-files");
+    files.replaceChildren();
+    layout.sheets.forEach((sheet, i) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.textContent = `Sheet ${i + 1} (SVG)`;
+      b.addEventListener("click", () => downloadFile(`triaxial cut sheet ${i + 1}.svg`, sheetSVG(sheet, settings), "image/svg+xml"));
+      files.append(b);
+    });
+    if (layout.sheets.length) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "primary";
+      b.textContent = "Map (PDF)";
+      b.addEventListener("click", () => downloadFile("triaxial cut sheets map.pdf", mapPDF(layout.sheets, settings, "Triaxial cut sheets"), "application/pdf"));
+      files.append(b);
+    }
+  };
+  form.addEventListener("input", (event) => update(event.target.name));
+  dialog.addEventListener("close", () => dialog.remove());
+  document.body.append(dialog);
+  update();
+  dialog.showModal();
+}
+
 const START_POLYGONS = [3, 4, 5, 6, 7, 8];
 
 app.setMenu([
   { id: "flip", label: "Flip over/under" },
   { id: "reset-view", label: "Reset view" },
+  { id: "cut-sheets", label: "Cut sheets\u2026", separatorBefore: true },
   ...START_POLYGONS.map((n, i) => ({ id: `start-${n}`, label: `Start over with ${aPolygon(n)}`, separatorBefore: i === 0 })),
   ...START_POLYGONS.map((n, i) => ({ id: `piece-${n}`, label: `Add a loose ${polygonName(n)}`, separatorBefore: i === 0 })),
 ]);
@@ -1096,6 +1245,8 @@ app.addEventListener("menu-select", (event) => {
     applyEdit("Flip over/under", flipWeave);
   } else if (id === "reset-view") {
     controls.reset();
+  } else if (id === "cut-sheets") {
+    openCutSheets();
   } else if (id.startsWith("piece-")) {
     const n = Number(id.slice("piece-".length));
     if (!joining) applyEdit(`Add a loose ${polygonName(n)}`, () => addLoosePiece(n));

@@ -225,3 +225,51 @@ html, body {
   cursor: pointer;
 }
 .name-dialog button.primary { background: #4c8dff; border-color: #4c8dff; color: #fff; font-weight: 600; }
+
+/* cut sheets dialog */
+.cut-dialog {
+  border: 1px solid rgba(255,255,255,0.12);
+  border-radius: 12px;
+  background: #1f2126;
+  color: #e6e8ec;
+  padding: 18px 20px 16px;
+  inline-size: min(560px, calc(100vw - 32px));
+  max-block-size: calc(100vh - 48px);
+  font: 13px/1.45 system-ui, sans-serif;
+}
+.cut-dialog::backdrop { background: rgba(0,0,0,0.45); }
+.cut-dialog h2 { margin: 0 0 6px; font-size: 16px; }
+.cut-dialog .cut-model { margin: 0 0 12px; color: #c9ccd3; }
+.cut-dialog .cut-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 16px; }
+.cut-dialog .cut-grid label { display: flex; flex-direction: column; gap: 3px; color: #9aa0aa; }
+.cut-dialog .cut-grid label > span { color: #e6e8ec; }
+.cut-dialog .cut-grid label.cut-check { flex-direction: row; align-items: center; gap: 6px; color: #e6e8ec; }
+.cut-dialog .cut-grid label.cut-check span input { inline-size: 4.5em; }
+.cut-dialog input[type="number"] {
+  inline-size: 6em;
+  padding: 4px 6px;
+  border-radius: 6px;
+  border: 1px solid rgba(255,255,255,0.18);
+  background: #14151a;
+  color: inherit;
+  font: inherit;
+}
+.cut-dialog input[type="number"]:disabled { opacity: 0.4; }
+.cut-dialog input[type="checkbox"] { margin: 0; accent-color: #4c8dff; }
+.cut-dialog .cut-warning { margin: 12px 0 0; color: #f2b38a; }
+.cut-dialog .cut-list { margin: 12px 0 0; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+.cut-dialog .cut-list th, .cut-dialog .cut-list td { padding: 2px 14px 2px 0; text-align: right; }
+.cut-dialog .cut-list th { color: #9aa0aa; font-weight: 500; }
+.cut-dialog .cut-summary { margin: 10px 0 0; }
+.cut-dialog .cut-files, .cut-dialog .cut-buttons { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.cut-dialog .cut-buttons { justify-content: flex-end; }
+.cut-dialog button {
+  padding: 6px 14px;
+  border-radius: 7px;
+  border: 1px solid rgba(255,255,255,0.14);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.cut-dialog button.primary { background: #4c8dff; border-color: #4c8dff; color: #fff; font-weight: 600; }

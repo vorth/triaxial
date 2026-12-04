@@ -155,6 +155,37 @@ spot broken symmetry: a design meant to be three-fold symmetric showed
 11, 12, 1, 1, 11 strips of 5, 6, 7, 8, 10 spans where a closing hexagon had
 been joined one end over on one of its three octagons.
 
+### Cut sheets (cutSheets.js)
+
+Menu > "Cut sheets..." opens a dialog (`openCutSheets` in `main.js`) that
+turns the strips into pieces to cut from card. Settings (span length in
+mm, or "fit widest to" in inches; strip width; extra at each end; holes
+and their diameter; square sheet size and margin; spares) persist in
+localStorage `triaxial.cutSheets`, not the document. Run `node --test
+cutSheets.test.js` after changing `cutSheets.js`.
+- `cutList(model)`: per strip, spans and `units` (sum of `spanSize`, so a
+  resized cell's spans count at their size). Cut length = units x span
+  length + 2 x end allowance.
+- `layoutSheets`: first fit, longest first. Strips lie side by side and
+  end to end with no gap, so each shared edge is a single cut; cut lines
+  are merged per sheet. A sheet whose first strip is longer than the
+  usable side (sheet minus 2 margins) is laid out with every row parallel
+  to the diagonal; strips longer than the diagonal are reported, not
+  placed. Spares fill leftover row space at the design's own lengths and
+  never open a sheet.
+- Holes sit one end allowance in from each end, so hole to hole is the
+  woven length: pinning two strip ends together through their holes puts
+  their crossing exactly where the design has it (the user fastens with
+  brads instead of glue for precision).
+- Files: `sheetSVG` (full size, `width="12in"`, lines and circles only, for
+  Cricut Design Space and the like; open paths are fine there) and
+  `mapPDF`, a PDF written by hand (Helvetica, one page per sheet, each
+  piece outlined and labelled, spares in blue): no library, so no CDN
+  dependency. Each download starts from its own button click.
+- Model size is shown as narrowest to widest width over all directions
+  (`modelWidths`: 1000 sampled directions, then a local search), so it
+  does not depend on how the model happens to lie.
+
 ### Deleting a cell
 
 Delete mode shows a marker in every cell; a click removes that cell,
