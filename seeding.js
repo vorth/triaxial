@@ -4,13 +4,17 @@
 // supplies the chain positions (from wherever positions currently live) and
 // decides where the results go.
 //
-// Chord-ratio construction: given 3 consecutive polygon vertices (A, B, C),
-// the next vertex D satisfies D = A + R(n)*(C - B), i.e. chord A->D is
-// parallel to chord B->C, scaled by R(n) = sin(3*pi/n)/sin(pi/n) (R=1 for
-// squares, the golden ratio for pentagons, 2 for hexagons). Sliding the
-// window (A,B,C)->(B,C,D) generates the rest. The chain is real mesh
-// points, so the result is "affine regular" (sheared by the existing
-// angles), not an exact regular polygon - fine as a seed.
+// Fresh polygon vertices: the unit-edge regular n-gon that best fits the
+// chain (least squares over rigid motions), with the chain matched to n-gon
+// vertices 0..m-1 and the fresh vertices read off the rest. Fresh edges are
+// then exactly one unit and the junction edges as close as the chain allows,
+// however curved or uneven the mesh already is there.
+//
+// (The earlier chord-ratio construction, D = A + R(n)*(C - B) slid along
+// the chain's last three points, only looked at those three points and
+// extrapolated: on a mesh that had left the plane it seeded spans from 0.6
+// to 3.4 units long with 100-degree twists. It remains as the fallback for
+// a collinear chain, where no fit exists.)
 //
 // `knownPts`: positions {x,y,z} of [u, ...siteVerts, w] (or [u, ...siteVerts]
 // for a fuse), in polygon-loop order, exactly as WeaveGraph.placePolygon
@@ -20,25 +24,8 @@
 // Returns { mid: [{x,y,z}...], apex: [{x,y,z}...] }.
 export function seedPlacementPositions(knownPts, midCount, apexCount) {
   const n = knownPts.length + midCount; // total sides of the new polygon
-  const ratio = n === 3 ? 0 : Math.sin((3 * Math.PI) / n) / Math.sin(Math.PI / n);
-
-  const loopPts = knownPts.slice();
-  const mid = [];
-  let A = loopPts[loopPts.length - 3];
-  let B = loopPts[loopPts.length - 2];
-  let C = loopPts[loopPts.length - 1];
-  for (let i = 0; i < midCount; i++) {
-    const D = {
-      x: A.x + ratio * (C.x - B.x),
-      y: A.y + ratio * (C.y - B.y),
-      z: A.z + ratio * (C.z - B.z),
-    };
-    mid.push(D);
-    loopPts.push(D);
-    A = B;
-    B = C;
-    C = D;
-  }
+  const mid = midCount > 0 ? fitRegularPolygon(knownPts, n) || chordRatioVertices(knownPts, midCount, n) : [];
+  const loopPts = knownPts.concat(mid);
 
   // Local surface normal at this corner (from the chain's first 3 known
   // points), used only to give triangle apexes a small alternating fold
@@ -95,4 +82,77 @@ export function seedPlacementPositions(knownPts, midCount, apexCount) {
     });
   }
   return { mid, apex };
+}
+
+// Vertices m..n-1 of the unit-edge regular n-gon whose vertices 0..m-1 best
+// fit `known` (m = known.length >= 3). The n-gon is planar, so the rigid
+// motion is the 3x2 matrix with orthonormal columns nearest the covariance
+// A = sum (p_i - pbar)(q_i - qbar)^T, i.e. its polar factor A (A^T A)^-1/2.
+// Returns null when the chain is (nearly) collinear.
+function fitRegularPolygon(known, n) {
+  const m = known.length;
+  const r = 1 / (2 * Math.sin(Math.PI / n));
+  const q = [];
+  for (let i = 0; i < n; i++) q.push([r * Math.cos((2 * Math.PI * i) / n), r * Math.sin((2 * Math.PI * i) / n)]);
+  let px = 0;
+  let py = 0;
+  let pz = 0;
+  let qx = 0;
+  let qy = 0;
+  for (let i = 0; i < m; i++) {
+    px += known[i].x / m;
+    py += known[i].y / m;
+    pz += known[i].z / m;
+    qx += q[i][0] / m;
+    qy += q[i][1] / m;
+  }
+  // A: 3x2, columns a and b
+  const a = [0, 0, 0];
+  const b = [0, 0, 0];
+  for (let i = 0; i < m; i++) {
+    const d = [known[i].x - px, known[i].y - py, known[i].z - pz];
+    const u = q[i][0] - qx;
+    const v = q[i][1] - qy;
+    for (let k = 0; k < 3; k++) {
+      a[k] += d[k] * u;
+      b[k] += d[k] * v;
+    }
+  }
+  // S = A^T A (2x2 symmetric), S^-1/2 = (S + sqrt(det) I)^-1 * sqrt(tr + 2 sqrt(det))
+  const saa = a[0] * a[0] + a[1] * a[1] + a[2] * a[2];
+  const sab = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  const sbb = b[0] * b[0] + b[1] * b[1] + b[2] * b[2];
+  const det = saa * sbb - sab * sab;
+  if (!(det > 1e-9 * saa * sbb) || det <= 0) return null;
+  const sd = Math.sqrt(det);
+  const scale = Math.sqrt(saa + sbb + 2 * sd) / ((saa + sd) * (sbb + sd) - sab * sab);
+  const i00 = (sbb + sd) * scale;
+  const i01 = -sab * scale;
+  const i11 = (saa + sd) * scale;
+  // M = A S^-1/2: images of the template's x and y axes
+  const ex = [a[0] * i00 + b[0] * i01, a[1] * i00 + b[1] * i01, a[2] * i00 + b[2] * i01];
+  const ey = [a[0] * i01 + b[0] * i11, a[1] * i01 + b[1] * i11, a[2] * i01 + b[2] * i11];
+  const out = [];
+  for (let i = m; i < n; i++) {
+    const u = q[i][0] - qx;
+    const v = q[i][1] - qy;
+    out.push({ x: px + ex[0] * u + ey[0] * v, y: py + ex[1] * u + ey[1] * v, z: pz + ex[2] * u + ey[2] * v });
+  }
+  return out;
+}
+
+function chordRatioVertices(knownPts, midCount, n) {
+  const ratio = n === 3 ? 0 : Math.sin((3 * Math.PI) / n) / Math.sin(Math.PI / n);
+  const mid = [];
+  let A = knownPts[knownPts.length - 3];
+  let B = knownPts[knownPts.length - 2];
+  let C = knownPts[knownPts.length - 1];
+  for (let i = 0; i < midCount; i++) {
+    const D = { x: A.x + ratio * (C.x - B.x), y: A.y + ratio * (C.y - B.y), z: A.z + ratio * (C.z - B.z) };
+    mid.push(D);
+    A = B;
+    B = C;
+    C = D;
+  }
+  return mid;
 }
