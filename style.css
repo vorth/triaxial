@@ -12,6 +12,9 @@ html, body {
   inline-size: 100%;
   block-size: 100%;
   overflow: hidden;
+  /* its own stacking context, so the toolbar and other overlays (z-index 10)
+     stay under design-app's menu and panels (z-index 3) */
+  isolation: isolate;
   /* a soft pool of light behind the model, fading to deep slate */
   background:
     radial-gradient(ellipse 70% 60% at 50% 42%, #2c313b 0%, #1f232b 45%, #15171c 100%);
