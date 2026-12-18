@@ -258,37 +258,109 @@ function seed(n = 6) {
 }
 
 // A loose piece: one more cell with its triangles, not attached to
-// anything, put down beside the design as the camera sees it and facing
-// the camera. It is grown like the rest and attached by joining strip
-// ends (join mode brings it to where its ends are paired, see startJoin).
-function addLoosePiece(n) {
-  // the design's middle and how far it reaches from there
-  const places = [];
+// anything, put down where the background was clicked, at the depth of the
+// design's middle and facing the camera. It goes only where it is clear of
+// every piece already there, as the camera sees them: its outline (with a
+// margin for the strip ends) must not meet any piece's convex outline on
+// screen. Outlines apart on screen cannot meet in space either. It is grown
+// like the rest and attached by joining strip ends (join mode brings it to
+// where its ends are paired, see startJoin).
+const LOOSE_PIECE_MARGIN = 0.75;
+function addLoosePieceAt(clientX, clientY, n) {
+  const rect = renderer.domElement.getBoundingClientRect();
+  const onScreen = (p) => {
+    const s = p.clone().project(camera);
+    return { x: ((s.x + 1) / 2) * rect.width, y: ((1 - s.y) / 2) * rect.height };
+  };
+  const pieceOf = graph.pieces();
+  const outlines = new Map(); // piece -> screen points
+  const middle = new THREE.Vector3();
+  let count = 0;
   for (const v of stripModel.crossings.keys()) {
     const p = crossingPosition(stripModel, stripState, v);
-    if (p) places.push(new THREE.Vector3(p.x, p.y, p.z));
+    if (!p) continue;
+    const at = new THREE.Vector3(p.x, p.y, p.z);
+    middle.add(at);
+    count++;
+    const piece = pieceOf.get(v);
+    if (!outlines.has(piece)) outlines.set(piece, []);
+    outlines.get(piece).push(onScreen(at));
   }
-  const middle = new THREE.Vector3();
-  for (const p of places) middle.addScaledVector(p, 1 / places.length);
-  const reach = Math.max(0, ...places.map((p) => p.distanceTo(middle)));
+  middle.divideScalar(count);
+
+  pointer.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+  pointer.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+  raycaster.setFromCamera(pointer, camera);
+  const facing = camera.getWorldDirection(new THREE.Vector3());
+  const centre = raycaster.ray.intersectPlane(new THREE.Plane().setFromNormalAndCoplanarPoint(facing, middle), new THREE.Vector3());
+  if (!centre) return false;
   const right = new THREE.Vector3(1, 0, 0).applyQuaternion(camera.quaternion);
   const up = new THREE.Vector3(0, 1, 0).applyQuaternion(camera.quaternion);
 
+  // the new piece's reach: its strip ends (see seedLayout), plus the margin
+  const reach = 1 / (2 * Math.tan(Math.PI / n)) + Math.sqrt(3) / 2 + LOOSE_PIECE_MARGIN;
+  const footprint = [];
+  for (let i = 0; i < 24; i++) {
+    const a = (2 * Math.PI * i) / 24;
+    footprint.push(onScreen(centre.clone().addScaledVector(right, reach * Math.cos(a)).addScaledVector(up, reach * Math.sin(a))));
+  }
+  const mine = convexHull(footprint);
+  for (const points of outlines.values()) if (convexOverlap(mine, convexHull(points))) return false;
+
   const { polyVerts, apexVerts } = graph.addPiece(n);
-  const flat = seedLayout(polyVerts, apexVerts);
-  const size = Math.max(...[...flat.values()].map((p) => Math.hypot(p.x, p.y)));
-  const centre = middle.clone().addScaledVector(right, reach + size + 1);
   const seeded = new Map();
-  for (const [v, p] of flat) {
+  for (const [v, p] of seedLayout(polyVerts, apexVerts)) {
     const at = centre.clone().addScaledVector(right, p.x).addScaledVector(up, p.y);
     seeded.set(v, { x: at.x, y: at.y, z: at.z });
   }
   rebuildStrips(seeded);
   rebuildTargets();
-  // step back, if need be, far enough to see the new piece beside the rest
-  const fits = (reach + 2 * size + 2) / Math.tan(((Math.min(camera.fov, camera.fov * camera.aspect) / 2) * Math.PI) / 180);
-  const away = camera.position.clone().sub(controls.target);
-  if (away.length() < fits) camera.position.copy(controls.target).addScaledVector(away.normalize(), fits);
+  return true;
+}
+
+// Convex hull of 2D points, counterclockwise (Andrew's monotone chain).
+function convexHull(points) {
+  const pts = [...points].sort((a, b) => a.x - b.x || a.y - b.y);
+  if (pts.length < 3) return pts;
+  const cross = (o, a, b) => (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+  const lower = [];
+  for (const p of pts) {
+    while (lower.length >= 2 && cross(lower[lower.length - 2], lower[lower.length - 1], p) <= 0) lower.pop();
+    lower.push(p);
+  }
+  const upper = [];
+  for (const p of pts.reverse()) {
+    while (upper.length >= 2 && cross(upper[upper.length - 2], upper[upper.length - 1], p) <= 0) upper.pop();
+    upper.push(p);
+  }
+  return lower.slice(0, -1).concat(upper.slice(0, -1));
+}
+
+// Whether two convex polygons meet: they do unless some edge's normal
+// separates them.
+function convexOverlap(a, b) {
+  for (const poly of [a, b]) {
+    for (let i = 0; i < poly.length; i++) {
+      const p = poly[i];
+      const q = poly[(i + 1) % poly.length];
+      const nx = q.y - p.y;
+      const ny = p.x - q.x;
+      if (nx === 0 && ny === 0) continue;
+      const span = (pts) => {
+        let lo = Infinity;
+        let hi = -Infinity;
+        for (const r of pts) {
+          const d = r.x * nx + r.y * ny;
+          lo = Math.min(lo, d);
+          hi = Math.max(hi, d);
+        }
+        return [lo, hi];
+      };
+      const [alo, ahi] = span(a);
+      const [blo, bhi] = span(b);
+      if (ahi < blo || bhi < alo) return false;
+    }
+  }
   return true;
 }
 seed();
@@ -680,7 +752,53 @@ function cellCenter(polygonId) {
 // Mode chooser UI
 // ---------------------------------------------------------------------------
 
-const polygonGroup = document.getElementById("polygon-group");
+const placeButton = document.getElementById("place-mode");
+const placeMenuButton = document.getElementById("place-menu-btn");
+const placeMenu = document.getElementById("place-menu");
+let placeN = 6; // the polygon the add tool places, kept while other tools are in use
+
+const START_POLYGONS = [3, 4, 5, 6, 7, 8];
+
+// Tool icons, on a 24 x 24 grid. A hexagon here is flat on top and bottom.
+function hexagonPath(r) {
+  const corners = Array.from({ length: 6 }, (_, k) => [12 + r * Math.cos((k * Math.PI) / 3), 12 + r * Math.sin((k * Math.PI) / 3)]);
+  return "M" + corners.map(([x, y]) => `${x.toFixed(2)} ${y.toFixed(2)}`).join(" L") + " Z";
+}
+
+// An arrow at `angle` from the middle, from distance `from` to `to`, with
+// its head at `to`.
+function arrowPath(angle, from, to) {
+  const at = (d, turn = 0, back = 0) => {
+    const [ux, uy] = [Math.cos(angle), Math.sin(angle)];
+    const s = Math.sign(to - from);
+    const [hx, hy] = [Math.cos(angle + turn), Math.sin(angle + turn)];
+    return `${(12 + ux * d - s * hx * back).toFixed(2)} ${(12 + uy * d - s * hy * back).toFixed(2)}`;
+  };
+  const head = 2.2;
+  return `M${at(from)} L${at(to)} M${at(to, 0.6, head)} L${at(to)} L${at(to, -0.6, head)}`;
+}
+
+function edgeArrows(from, to) {
+  return Array.from({ length: 6 }, (_, k) => arrowPath(Math.PI / 6 + (k * Math.PI) / 3, from, to)).join(" ");
+}
+
+const TOOL_ICONS = {
+  // two strip ends, tip to tip, and the line that joins them
+  join: `<path d="M2 6 L9.5 12 L2 18 Z M22 6 L14.5 12 L22 18 Z"/><path class="accent" d="M9.5 12 H14.5" stroke-dasharray="1.4 1.4"/>`,
+  grow: `<path class="hex" d="${hexagonPath(5.4)}"/><path class="arrows" d="${edgeArrows(7.6, 11)}"/>`,
+  shrink: `<path class="hex" d="${hexagonPath(11.3)}"/><path class="arrows" d="${edgeArrows(7.8, 4.6)}"/>`,
+  // a dome, turned through to the other side
+  punch: `<path d="M3 15 Q12 1 21 15"/><path d="M3 15 Q12 29 21 15" stroke-dasharray="1.6 1.6"/><path d="${arrowPath(Math.PI / 2, -3.5, 7)}"/>`,
+  delete: `<path d="${hexagonPath(8)}"/><path class="cross" d="M4 4 L20 20 M20 4 L4 20"/>`,
+};
+
+function toolIcon(type) {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("aria-hidden", "true");
+  svg.innerHTML = TOOL_ICONS[type];
+  return svg;
+}
 let resizeNote = ""; // what the last grow or shrink click did, for the hint
 const hint = document.getElementById("hint");
 
@@ -700,11 +818,11 @@ function updateHint() {
   if (currentMode.type === "delete") {
     hint.textContent = deletableCells().length
       ? "Click the marker in a cell to delete it. Any cell can go; what was built on it stays."
-      : "The last cell cannot be deleted. To begin again, choose a Start over entry in the menu.";
+      : "The last cell cannot be deleted. To begin again, choose New.";
   } else if (currentMode.type === "punch") {
     hint.textContent = punchableCells().length
-      ? "Click the marker in a cell to punch it: the weave around it is pushed through to curl the other way."
-      : "Nothing to punch: only cells that are not hexagons make the weave curl.";
+      ? "Click the marker in a cell to flip it: the weave around it is pushed through to curl the other way."
+      : "Nothing to flip: only cells that are not hexagons make the weave curl.";
   } else if (currentMode.type === "grow" || currentMode.type === "shrink") {
     const grow = currentMode.type === "grow";
     const percent = Math.round((RESIZE_STEP - 1) * 100);
@@ -731,6 +849,8 @@ function updateHint() {
       `Click a highlighted vertex to place ${aPolygon(currentMode.n)}.` +
       (graph.closingSize() ? " A ring with no strip ends left closes with its own polygon, whatever is selected." : "");
   }
+  if (currentMode.type === "place")
+    hint.textContent += ` Click the background, clear of the design, to start a loose ${polygonName(currentMode.n)}.`;
   showStatus(currentMode.type === "join" && !joining ? joinHint() : "");
   if (joinGo) joinGo.hidden = !(currentMode.type === "join" && joinPairs.length > 0 && !joining);
 }
@@ -759,6 +879,7 @@ for (const type of ["join", "grow", "shrink", "punch", "delete"]) {
   const btn = document.getElementById(type + "-mode");
   if (!btn) continue;
   toolButtons.set(type, btn);
+  btn.prepend(toolIcon(type));
   btn.addEventListener("click", () => setMode({ type }));
 }
 
@@ -770,16 +891,54 @@ function setMode(mode) {
   joinWarned = "";
   joinPick = null;
   for (const [type, btn] of toolButtons) btn.classList.toggle("active", mode.type === type);
-  for (const btn of polygonGroup.querySelectorAll(".mode-btn")) {
-    btn.classList.toggle("active", mode.type === "place" && parseInt(btn.dataset.n, 10) === mode.n);
+  if (mode.type === "place") placeN = mode.n;
+  if (placeButton) {
+    placeButton.classList.toggle("active", mode.type === "place");
+    placeButton.querySelector("svg")?.remove();
+    placeButton.prepend(polygonIcon(placeN));
+    placeButton.title = `Add ${aPolygon(placeN)}`;
+    placeButton.setAttribute("aria-label", placeButton.title);
+    for (const btn of placeMenu.children) btn.classList.toggle("active", Number(btn.dataset.n) === placeN);
   }
   rebuildTargets();
 }
 
-for (const btn of polygonGroup.querySelectorAll(".mode-btn[data-n]")) {
-  btn.addEventListener("click", () => setMode({ type: "place", n: parseInt(btn.dataset.n, 10) }));
+// The add tool: one button that places the chosen polygon, and a dropdown
+// of the polygons to choose from.
+function showPlaceMenu(open) {
+  placeMenu.hidden = !open;
+  placeMenuButton.setAttribute("aria-expanded", String(open));
 }
-rebuildTargets();
+
+if (placeButton) {
+  for (const n of START_POLYGONS) {
+    const btn = document.createElement("button");
+    btn.className = "mode-btn icon-btn";
+    btn.dataset.n = n;
+    btn.title = polygonName(n);
+    btn.setAttribute("aria-label", polygonName(n));
+    btn.setAttribute("role", "menuitem");
+    btn.append(polygonIcon(n));
+    btn.addEventListener("click", () => {
+      showPlaceMenu(false);
+      setMode({ type: "place", n });
+    });
+    placeMenu.append(btn);
+  }
+  placeButton.addEventListener("click", () => setMode({ type: "place", n: placeN }));
+  placeMenuButton.addEventListener("click", () => showPlaceMenu(placeMenu.hidden && !joining));
+  document.addEventListener("pointerdown", (e) => {
+    if (!placeMenu.hidden && !e.target.closest(".add-tool")) showPlaceMenu(false);
+  });
+  // Escape closes the menu and nothing else (in join mode it would also
+  // drop the pairs), so this listens ahead of the others.
+  window.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape" || placeMenu.hidden) return;
+    showPlaceMenu(false);
+    e.stopImmediatePropagation();
+  }, true);
+}
+setMode(currentMode);
 
 // Flipping over/under can't be a continuous motion (every crossing would
 // have to pass through itself), so rebuild the strips from the current
@@ -819,12 +978,19 @@ function onPointerUp(e) {
 
   const meshes = Array.from(targetMeshes.values());
   const hits = raycaster.intersectObjects(meshes, false);
-  if (hits.length === 0) return;
+  if (hits.length === 0) {
+    // the background, in place mode: a loose piece, if it is clear of the rest
+    if (currentMode.type === "place") {
+      const n = currentMode.n;
+      applyEdit(`Add a loose ${polygonName(n)}`, () => addLoosePieceAt(e.clientX, e.clientY, n));
+    }
+    return;
+  }
 
   const { vertexId, cellId } = hits[0].object.userData;
   if (currentMode.type === "join") handleJoinClick(vertexId);
   else if (cellId === undefined) handleTargetClick(vertexId);
-  else if (currentMode.type === "punch") applyEdit("Punch", () => punchAt(cellId), true);
+  else if (currentMode.type === "punch") applyEdit("Flip cell", () => punchAt(cellId), true);
   else if (currentMode.type === "grow") applyEdit("Grow cell", () => resizeCell(cellId, RESIZE_STEP));
   else if (currentMode.type === "shrink") applyEdit("Shrink cell", () => resizeCell(cellId, 1 / RESIZE_STEP));
   else if (currentMode.type === "delete") applyEdit("Delete cell", () => deleteCell(cellId));
@@ -1229,34 +1395,72 @@ function openCutSheets() {
   dialog.showModal();
 }
 
-const START_POLYGONS = [3, 4, 5, 6, 7, 8];
+// A regular n-gon resting on a side, centred top to bottom.
+function polygonIcon(n) {
+  const angles = Array.from({ length: n }, (_, k) => Math.PI / 2 + Math.PI / n + (2 * Math.PI * k) / n);
+  const ys = angles.map((a) => Math.sin(a));
+  const dy = -(Math.min(...ys) + Math.max(...ys)) / 2;
+  const points = angles.map((a) => `${(0.85 * Math.cos(a)).toFixed(3)},${(0.85 * (Math.sin(a) + dy)).toFixed(3)}`);
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("viewBox", "-1 -1 2 2");
+  svg.setAttribute("aria-hidden", "true");
+  const polygon = document.createElementNS("http://www.w3.org/2000/svg", "polygon");
+  polygon.setAttribute("points", points.join(" "));
+  svg.append(polygon);
+  return svg;
+}
+
+// Which polygon a new design starts from. <design-app> has already
+// discarded the old document when it sends app-new, so there is nothing to
+// cancel back to: Escape gives a hexagon, as New always did.
+function askStartPolygon() {
+  return new Promise((resolve) => {
+    const dialog = document.createElement("dialog");
+    dialog.className = "name-dialog";
+    const form = document.createElement("form");
+    form.method = "dialog";
+    const label = document.createElement("label");
+    label.textContent = "Start the new design from";
+    const buttons = document.createElement("div");
+    buttons.className = "name-buttons start-buttons";
+    let answer = 6;
+    for (const n of START_POLYGONS) {
+      const b = document.createElement("button");
+      b.type = "submit";
+      b.title = polygonName(n);
+      b.setAttribute("aria-label", polygonName(n));
+      b.append(polygonIcon(n));
+      if (n === 6) b.className = "primary";
+      b.addEventListener("click", () => (answer = n));
+      buttons.append(b);
+    }
+    form.append(label, buttons);
+    dialog.append(form);
+    dialog.addEventListener("cancel", () => (answer = 6));
+    dialog.addEventListener("close", () => {
+      dialog.remove();
+      resolve(answer);
+    });
+    document.body.append(dialog);
+    dialog.showModal();
+    buttons.querySelector(".primary").focus();
+  });
+}
 
 app.setMenu([
-  { id: "flip", label: "Flip over/under" },
+  { id: "flip", label: "Swap over/under" },
   { id: "reset-view", label: "Reset view" },
   { id: "cut-sheets", label: "Cut sheets\u2026", separatorBefore: true },
-  ...START_POLYGONS.map((n, i) => ({ id: `start-${n}`, label: `Start over with ${aPolygon(n)}`, separatorBefore: i === 0 })),
-  ...START_POLYGONS.map((n, i) => ({ id: `piece-${n}`, label: `Add a loose ${polygonName(n)}`, separatorBefore: i === 0 })),
 ]);
 
 app.addEventListener("menu-select", (event) => {
   const { id } = event.detail;
   if (id === "flip") {
-    applyEdit("Flip over/under", flipWeave);
+    applyEdit("Swap over/under", flipWeave);
   } else if (id === "reset-view") {
     controls.reset();
   } else if (id === "cut-sheets") {
     openCutSheets();
-  } else if (id.startsWith("piece-")) {
-    const n = Number(id.slice("piece-".length));
-    if (!joining) applyEdit(`Add a loose ${polygonName(n)}`, () => addLoosePiece(n));
-  } else if (id.startsWith("start-")) {
-    const n = Number(id.slice("start-".length));
-    applyEdit(`Start over with ${aPolygon(n)}`, () => {
-      seed(n);
-      rebuildTargets();
-      return true;
-    });
   }
 });
 
@@ -1272,8 +1476,8 @@ app.addEventListener("app-open", (event) => {
   }
 });
 
-app.addEventListener("app-new", () => {
-  seed();
+app.addEventListener("app-new", async () => {
+  seed(await askStartPolygon());
   rebuildTargets();
 });
 

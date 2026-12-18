@@ -117,8 +117,13 @@ different apexes to flank it):
   fewer than 3 vertices (a single vertex `s` on the far side): the two apex
   triangles both contain `s`, so merging them would make them share an edge.
 
-A design starts from one polygon of any size (`seedPolygon(n)`; the menu has
-a Start over entry for 3 to 8 sides, the same sizes as the toolbar, and New gives a hexagon). With that and
+A design starts from one polygon of any size (`seedPolygon(n)`; New asks for
+3 to 8 sides, the same sizes as the toolbar, with a dialog of the page's own,
+`askStartPolygon` in `main.js`, and Escape gives a hexagon, as does the first
+launch). Starting over is New, not an undoable edit: design-app then confirms
+discarding unsaved work, resets the file name, clears undo and the autosave
+draft. design-app has already discarded the old document when it sends
+`app-new`, so the dialog has no Cancel. With that and
 the closing placement the app can build closed polyhedral weaves: triangle,
 three squares, triangle is the triangular prism, the smallest design that is
 a single strip (18 spans through 9 crossings, each crossed twice).
@@ -276,9 +281,14 @@ the number of the piece it is in. A loose piece is grown like the first
 (its last cell too, as long as the design has another), and becomes part
 of another piece when an end of one is
 joined to an end of the other: `joinApexes` merges the two loops. In the
-app: "Add a loose hexagon" (and the other polygons) in the menu puts the
-piece beside the design as the camera sees it, facing the camera, and
-steps the camera back if it would be out of view.
+app: in place mode, a click on the background that hits no marker puts
+the selected polygon there as a loose piece (`addLoosePieceAt`), at the
+depth of the design's middle, facing the camera, but only where it is
+clear of the design: its outline, out to its strip ends plus a margin
+(`LOOSE_PIECE_MARGIN`), must not meet the convex outline of any existing
+piece as projected on screen (so a click in the hole of a ring does
+nothing). Outlines apart on screen cannot meet in space. This replaced
+the menu's "Add a loose ..." commands.
 
 This is how to add a cap, or anything else that would have to be bent a
 long way round to reach: build it loose, then join it on (see
@@ -494,6 +504,9 @@ a new `main.js` with older `weaveGraph.js`, `strips.js` and `stripState.js`
 showed the Grow and Shrink buttons but no markers, with no error.
 
 ### Punch (stripState.js `punchStripState`)
+
+The UI calls this tool **Flip** (button, hint, undo label, help, the Flip
+Radius slider); the code keeps the name punch.
 
 A cell that is not a hexagon makes the weave curl, and both directions are
 stable: which one it takes is decided by whatever broke the symmetry when
