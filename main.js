@@ -258,37 +258,109 @@ function seed(n = 6) {
 }
 
 // A loose piece: one more cell with its triangles, not attached to
-// anything, put down beside the design as the camera sees it and facing
-// the camera. It is grown like the rest and attached by joining strip
-// ends (join mode brings it to where its ends are paired, see startJoin).
-function addLoosePiece(n) {
-  // the design's middle and how far it reaches from there
-  const places = [];
+// anything, put down where the background was clicked, at the depth of the
+// design's middle and facing the camera. It goes only where it is clear of
+// every piece already there, as the camera sees them: its outline (with a
+// margin for the strip ends) must not meet any piece's convex outline on
+// screen. Outlines apart on screen cannot meet in space either. It is grown
+// like the rest and attached by joining strip ends (join mode brings it to
+// where its ends are paired, see startJoin).
+const LOOSE_PIECE_MARGIN = 0.75;
+function addLoosePieceAt(clientX, clientY, n) {
+  const rect = renderer.domElement.getBoundingClientRect();
+  const onScreen = (p) => {
+    const s = p.clone().project(camera);
+    return { x: ((s.x + 1) / 2) * rect.width, y: ((1 - s.y) / 2) * rect.height };
+  };
+  const pieceOf = graph.pieces();
+  const outlines = new Map(); // piece -> screen points
+  const middle = new THREE.Vector3();
+  let count = 0;
   for (const v of stripModel.crossings.keys()) {
     const p = crossingPosition(stripModel, stripState, v);
-    if (p) places.push(new THREE.Vector3(p.x, p.y, p.z));
+    if (!p) continue;
+    const at = new THREE.Vector3(p.x, p.y, p.z);
+    middle.add(at);
+    count++;
+    const piece = pieceOf.get(v);
+    if (!outlines.has(piece)) outlines.set(piece, []);
+    outlines.get(piece).push(onScreen(at));
   }
-  const middle = new THREE.Vector3();
-  for (const p of places) middle.addScaledVector(p, 1 / places.length);
-  const reach = Math.max(0, ...places.map((p) => p.distanceTo(middle)));
+  middle.divideScalar(count);
+
+  pointer.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+  pointer.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+  raycaster.setFromCamera(pointer, camera);
+  const facing = camera.getWorldDirection(new THREE.Vector3());
+  const centre = raycaster.ray.intersectPlane(new THREE.Plane().setFromNormalAndCoplanarPoint(facing, middle), new THREE.Vector3());
+  if (!centre) return false;
   const right = new THREE.Vector3(1, 0, 0).applyQuaternion(camera.quaternion);
   const up = new THREE.Vector3(0, 1, 0).applyQuaternion(camera.quaternion);
 
+  // the new piece's reach: its strip ends (see seedLayout), plus the margin
+  const reach = 1 / (2 * Math.tan(Math.PI / n)) + Math.sqrt(3) / 2 + LOOSE_PIECE_MARGIN;
+  const footprint = [];
+  for (let i = 0; i < 24; i++) {
+    const a = (2 * Math.PI * i) / 24;
+    footprint.push(onScreen(centre.clone().addScaledVector(right, reach * Math.cos(a)).addScaledVector(up, reach * Math.sin(a))));
+  }
+  const mine = convexHull(footprint);
+  for (const points of outlines.values()) if (convexOverlap(mine, convexHull(points))) return false;
+
   const { polyVerts, apexVerts } = graph.addPiece(n);
-  const flat = seedLayout(polyVerts, apexVerts);
-  const size = Math.max(...[...flat.values()].map((p) => Math.hypot(p.x, p.y)));
-  const centre = middle.clone().addScaledVector(right, reach + size + 1);
   const seeded = new Map();
-  for (const [v, p] of flat) {
+  for (const [v, p] of seedLayout(polyVerts, apexVerts)) {
     const at = centre.clone().addScaledVector(right, p.x).addScaledVector(up, p.y);
     seeded.set(v, { x: at.x, y: at.y, z: at.z });
   }
   rebuildStrips(seeded);
   rebuildTargets();
-  // step back, if need be, far enough to see the new piece beside the rest
-  const fits = (reach + 2 * size + 2) / Math.tan(((Math.min(camera.fov, camera.fov * camera.aspect) / 2) * Math.PI) / 180);
-  const away = camera.position.clone().sub(controls.target);
-  if (away.length() < fits) camera.position.copy(controls.target).addScaledVector(away.normalize(), fits);
+  return true;
+}
+
+// Convex hull of 2D points, counterclockwise (Andrew's monotone chain).
+function convexHull(points) {
+  const pts = [...points].sort((a, b) => a.x - b.x || a.y - b.y);
+  if (pts.length < 3) return pts;
+  const cross = (o, a, b) => (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+  const lower = [];
+  for (const p of pts) {
+    while (lower.length >= 2 && cross(lower[lower.length - 2], lower[lower.length - 1], p) <= 0) lower.pop();
+    lower.push(p);
+  }
+  const upper = [];
+  for (const p of pts.reverse()) {
+    while (upper.length >= 2 && cross(upper[upper.length - 2], upper[upper.length - 1], p) <= 0) upper.pop();
+    upper.push(p);
+  }
+  return lower.slice(0, -1).concat(upper.slice(0, -1));
+}
+
+// Whether two convex polygons meet: they do unless some edge's normal
+// separates them.
+function convexOverlap(a, b) {
+  for (const poly of [a, b]) {
+    for (let i = 0; i < poly.length; i++) {
+      const p = poly[i];
+      const q = poly[(i + 1) % poly.length];
+      const nx = q.y - p.y;
+      const ny = p.x - q.x;
+      if (nx === 0 && ny === 0) continue;
+      const span = (pts) => {
+        let lo = Infinity;
+        let hi = -Infinity;
+        for (const r of pts) {
+          const d = r.x * nx + r.y * ny;
+          lo = Math.min(lo, d);
+          hi = Math.max(hi, d);
+        }
+        return [lo, hi];
+      };
+      const [alo, ahi] = span(a);
+      const [blo, bhi] = span(b);
+      if (ahi < blo || bhi < alo) return false;
+    }
+  }
   return true;
 }
 seed();
@@ -777,6 +849,8 @@ function updateHint() {
       `Click a highlighted vertex to place ${aPolygon(currentMode.n)}.` +
       (graph.closingSize() ? " A ring with no strip ends left closes with its own polygon, whatever is selected." : "");
   }
+  if (currentMode.type === "place")
+    hint.textContent += ` Click the background, clear of the design, to start a loose ${polygonName(currentMode.n)}.`;
   showStatus(currentMode.type === "join" && !joining ? joinHint() : "");
   if (joinGo) joinGo.hidden = !(currentMode.type === "join" && joinPairs.length > 0 && !joining);
 }
@@ -904,7 +978,14 @@ function onPointerUp(e) {
 
   const meshes = Array.from(targetMeshes.values());
   const hits = raycaster.intersectObjects(meshes, false);
-  if (hits.length === 0) return;
+  if (hits.length === 0) {
+    // the background, in place mode: a loose piece, if it is clear of the rest
+    if (currentMode.type === "place") {
+      const n = currentMode.n;
+      applyEdit(`Add a loose ${polygonName(n)}`, () => addLoosePieceAt(e.clientX, e.clientY, n));
+    }
+    return;
+  }
 
   const { vertexId, cellId } = hits[0].object.userData;
   if (currentMode.type === "join") handleJoinClick(vertexId);
@@ -1370,7 +1451,6 @@ app.setMenu([
   { id: "flip", label: "Swap over/under" },
   { id: "reset-view", label: "Reset view" },
   { id: "cut-sheets", label: "Cut sheets\u2026", separatorBefore: true },
-  ...START_POLYGONS.map((n, i) => ({ id: `piece-${n}`, label: `Add a loose ${polygonName(n)}`, separatorBefore: i === 0 })),
 ]);
 
 app.addEventListener("menu-select", (event) => {
@@ -1381,9 +1461,6 @@ app.addEventListener("menu-select", (event) => {
     controls.reset();
   } else if (id === "cut-sheets") {
     openCutSheets();
-  } else if (id.startsWith("piece-")) {
-    const n = Number(id.slice("piece-".length));
-    if (!joining) applyEdit(`Add a loose ${polygonName(n)}`, () => addLoosePiece(n));
   }
 });
 

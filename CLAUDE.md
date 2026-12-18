@@ -281,9 +281,14 @@ the number of the piece it is in. A loose piece is grown like the first
 (its last cell too, as long as the design has another), and becomes part
 of another piece when an end of one is
 joined to an end of the other: `joinApexes` merges the two loops. In the
-app: "Add a loose hexagon" (and the other polygons) in the menu puts the
-piece beside the design as the camera sees it, facing the camera, and
-steps the camera back if it would be out of view.
+app: in place mode, a click on the background that hits no marker puts
+the selected polygon there as a loose piece (`addLoosePieceAt`), at the
+depth of the design's middle, facing the camera, but only where it is
+clear of the design: its outline, out to its strip ends plus a margin
+(`LOOSE_PIECE_MARGIN`), must not meet the convex outline of any existing
+piece as projected on screen (so a click in the hole of a ring does
+nothing). Outlines apart on screen cannot meet in space. This replaced
+the menu's "Add a loose ..." commands.
 
 This is how to add a cap, or anything else that would have to be bent a
 long way round to reach: build it loose, then join it on (see
