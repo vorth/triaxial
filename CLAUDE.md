@@ -33,6 +33,12 @@ file, it downloads again under the same name, and whether the browser then
 asks where to put it is the browser's own setting. Only Chrome and Edge
 save in place.
 
+design-app asks "Discard unsaved changes?" before New and Open with
+`confirm()`, which is the browser's alert. It awaits the answer, so
+`main.js` replaces `globalThis.confirm` with `askConfirm`, a `.name-dialog`
+returning a promise (Cancel focused, Discard primary). Nothing else in the
+app calls `confirm()`; it can go if design-app gets a dialog of its own.
+
 Document = `{ version: 1, graph: WeaveGraph.toJSON(), sigma, positions }`,
 positions being every graph vertex's `crossingPosition` (the graph's
 polygons carry a `size` when a cell has been resized; the graph has
