@@ -224,6 +224,10 @@ html, body {
   font: inherit;
   cursor: pointer;
 }
+.name-dialog .start-buttons { display: grid; grid-template-columns: repeat(3, 65px); justify-content: center; gap: 10px; }
+.name-dialog .start-buttons button { inline-size: 65px; block-size: 65px; padding: 8px; }
+.name-dialog .start-buttons svg { display: block; inline-size: 100%; block-size: 100%; }
+.name-dialog .start-buttons polygon { fill: rgba(255,255,255,0.10); stroke: currentColor; stroke-width: 0.08; stroke-linejoin: round; }
 .name-dialog button.primary { background: #4c8dff; border-color: #4c8dff; color: #fff; font-weight: 600; }
 
 /* cut sheets dialog */

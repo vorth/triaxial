@@ -700,7 +700,7 @@ function updateHint() {
   if (currentMode.type === "delete") {
     hint.textContent = deletableCells().length
       ? "Click the marker in a cell to delete it. Any cell can go; what was built on it stays."
-      : "The last cell cannot be deleted. To begin again, choose a Start over entry in the menu.";
+      : "The last cell cannot be deleted. To begin again, choose New.";
   } else if (currentMode.type === "punch") {
     hint.textContent = punchableCells().length
       ? "Click the marker in a cell to punch it: the weave around it is pushed through to curl the other way."
@@ -1231,11 +1231,62 @@ function openCutSheets() {
 
 const START_POLYGONS = [3, 4, 5, 6, 7, 8];
 
+// A regular n-gon resting on a side, centred top to bottom.
+function polygonIcon(n) {
+  const angles = Array.from({ length: n }, (_, k) => Math.PI / 2 + Math.PI / n + (2 * Math.PI * k) / n);
+  const ys = angles.map((a) => Math.sin(a));
+  const dy = -(Math.min(...ys) + Math.max(...ys)) / 2;
+  const points = angles.map((a) => `${(0.85 * Math.cos(a)).toFixed(3)},${(0.85 * (Math.sin(a) + dy)).toFixed(3)}`);
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("viewBox", "-1 -1 2 2");
+  svg.setAttribute("aria-hidden", "true");
+  const polygon = document.createElementNS("http://www.w3.org/2000/svg", "polygon");
+  polygon.setAttribute("points", points.join(" "));
+  svg.append(polygon);
+  return svg;
+}
+
+// Which polygon a new design starts from. <design-app> has already
+// discarded the old document when it sends app-new, so there is nothing to
+// cancel back to: Escape gives a hexagon, as New always did.
+function askStartPolygon() {
+  return new Promise((resolve) => {
+    const dialog = document.createElement("dialog");
+    dialog.className = "name-dialog";
+    const form = document.createElement("form");
+    form.method = "dialog";
+    const label = document.createElement("label");
+    label.textContent = "Start the new design from";
+    const buttons = document.createElement("div");
+    buttons.className = "name-buttons start-buttons";
+    let answer = 6;
+    for (const n of START_POLYGONS) {
+      const b = document.createElement("button");
+      b.type = "submit";
+      b.title = polygonName(n);
+      b.setAttribute("aria-label", polygonName(n));
+      b.append(polygonIcon(n));
+      if (n === 6) b.className = "primary";
+      b.addEventListener("click", () => (answer = n));
+      buttons.append(b);
+    }
+    form.append(label, buttons);
+    dialog.append(form);
+    dialog.addEventListener("cancel", () => (answer = 6));
+    dialog.addEventListener("close", () => {
+      dialog.remove();
+      resolve(answer);
+    });
+    document.body.append(dialog);
+    dialog.showModal();
+    buttons.querySelector(".primary").focus();
+  });
+}
+
 app.setMenu([
   { id: "flip", label: "Flip over/under" },
   { id: "reset-view", label: "Reset view" },
   { id: "cut-sheets", label: "Cut sheets\u2026", separatorBefore: true },
-  ...START_POLYGONS.map((n, i) => ({ id: `start-${n}`, label: `Start over with ${aPolygon(n)}`, separatorBefore: i === 0 })),
   ...START_POLYGONS.map((n, i) => ({ id: `piece-${n}`, label: `Add a loose ${polygonName(n)}`, separatorBefore: i === 0 })),
 ]);
 
@@ -1250,13 +1301,6 @@ app.addEventListener("menu-select", (event) => {
   } else if (id.startsWith("piece-")) {
     const n = Number(id.slice("piece-".length));
     if (!joining) applyEdit(`Add a loose ${polygonName(n)}`, () => addLoosePiece(n));
-  } else if (id.startsWith("start-")) {
-    const n = Number(id.slice("start-".length));
-    applyEdit(`Start over with ${aPolygon(n)}`, () => {
-      seed(n);
-      rebuildTargets();
-      return true;
-    });
   }
 });
 
@@ -1272,8 +1316,8 @@ app.addEventListener("app-open", (event) => {
   }
 });
 
-app.addEventListener("app-new", () => {
-  seed();
+app.addEventListener("app-new", async () => {
+  seed(await askStartPolygon());
   rebuildTargets();
 });
 
