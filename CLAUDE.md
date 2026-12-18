@@ -500,6 +500,9 @@ showed the Grow and Shrink buttons but no markers, with no error.
 
 ### Punch (stripState.js `punchStripState`)
 
+The UI calls this tool **Flip** (button, hint, undo label, help, the Flip
+Radius slider); the code keeps the name punch.
+
 A cell that is not a hexagon makes the weave curl, and both directions are
 stable: which one it takes is decided by whatever broke the symmetry when
 the cell went in (seeding jitter, the over/under offsets). Two pentagons

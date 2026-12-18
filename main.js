@@ -680,7 +680,53 @@ function cellCenter(polygonId) {
 // Mode chooser UI
 // ---------------------------------------------------------------------------
 
-const polygonGroup = document.getElementById("polygon-group");
+const placeButton = document.getElementById("place-mode");
+const placeMenuButton = document.getElementById("place-menu-btn");
+const placeMenu = document.getElementById("place-menu");
+let placeN = 6; // the polygon the add tool places, kept while other tools are in use
+
+const START_POLYGONS = [3, 4, 5, 6, 7, 8];
+
+// Tool icons, on a 24 x 24 grid. A hexagon here is flat on top and bottom.
+function hexagonPath(r) {
+  const corners = Array.from({ length: 6 }, (_, k) => [12 + r * Math.cos((k * Math.PI) / 3), 12 + r * Math.sin((k * Math.PI) / 3)]);
+  return "M" + corners.map(([x, y]) => `${x.toFixed(2)} ${y.toFixed(2)}`).join(" L") + " Z";
+}
+
+// An arrow at `angle` from the middle, from distance `from` to `to`, with
+// its head at `to`.
+function arrowPath(angle, from, to) {
+  const at = (d, turn = 0, back = 0) => {
+    const [ux, uy] = [Math.cos(angle), Math.sin(angle)];
+    const s = Math.sign(to - from);
+    const [hx, hy] = [Math.cos(angle + turn), Math.sin(angle + turn)];
+    return `${(12 + ux * d - s * hx * back).toFixed(2)} ${(12 + uy * d - s * hy * back).toFixed(2)}`;
+  };
+  const head = 2.2;
+  return `M${at(from)} L${at(to)} M${at(to, 0.6, head)} L${at(to)} L${at(to, -0.6, head)}`;
+}
+
+function edgeArrows(from, to) {
+  return Array.from({ length: 6 }, (_, k) => arrowPath(Math.PI / 6 + (k * Math.PI) / 3, from, to)).join(" ");
+}
+
+const TOOL_ICONS = {
+  // two strip ends, tip to tip, and the line that joins them
+  join: `<path d="M2 6 L9.5 12 L2 18 Z M22 6 L14.5 12 L22 18 Z"/><path class="accent" d="M9.5 12 H14.5" stroke-dasharray="1.4 1.4"/>`,
+  grow: `<path class="hex" d="${hexagonPath(5.4)}"/><path class="arrows" d="${edgeArrows(7.6, 11)}"/>`,
+  shrink: `<path class="hex" d="${hexagonPath(11.3)}"/><path class="arrows" d="${edgeArrows(7.8, 4.6)}"/>`,
+  // a dome, turned through to the other side
+  punch: `<path d="M3 15 Q12 1 21 15"/><path d="M3 15 Q12 29 21 15" stroke-dasharray="1.6 1.6"/><path d="${arrowPath(Math.PI / 2, -3.5, 7)}"/>`,
+  delete: `<path d="${hexagonPath(8)}"/><path class="cross" d="M4 4 L20 20 M20 4 L4 20"/>`,
+};
+
+function toolIcon(type) {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("aria-hidden", "true");
+  svg.innerHTML = TOOL_ICONS[type];
+  return svg;
+}
 let resizeNote = ""; // what the last grow or shrink click did, for the hint
 const hint = document.getElementById("hint");
 
@@ -703,8 +749,8 @@ function updateHint() {
       : "The last cell cannot be deleted. To begin again, choose New.";
   } else if (currentMode.type === "punch") {
     hint.textContent = punchableCells().length
-      ? "Click the marker in a cell to punch it: the weave around it is pushed through to curl the other way."
-      : "Nothing to punch: only cells that are not hexagons make the weave curl.";
+      ? "Click the marker in a cell to flip it: the weave around it is pushed through to curl the other way."
+      : "Nothing to flip: only cells that are not hexagons make the weave curl.";
   } else if (currentMode.type === "grow" || currentMode.type === "shrink") {
     const grow = currentMode.type === "grow";
     const percent = Math.round((RESIZE_STEP - 1) * 100);
@@ -759,6 +805,7 @@ for (const type of ["join", "grow", "shrink", "punch", "delete"]) {
   const btn = document.getElementById(type + "-mode");
   if (!btn) continue;
   toolButtons.set(type, btn);
+  btn.prepend(toolIcon(type));
   btn.addEventListener("click", () => setMode({ type }));
 }
 
@@ -770,16 +817,54 @@ function setMode(mode) {
   joinWarned = "";
   joinPick = null;
   for (const [type, btn] of toolButtons) btn.classList.toggle("active", mode.type === type);
-  for (const btn of polygonGroup.querySelectorAll(".mode-btn")) {
-    btn.classList.toggle("active", mode.type === "place" && parseInt(btn.dataset.n, 10) === mode.n);
+  if (mode.type === "place") placeN = mode.n;
+  if (placeButton) {
+    placeButton.classList.toggle("active", mode.type === "place");
+    placeButton.querySelector("svg")?.remove();
+    placeButton.prepend(polygonIcon(placeN));
+    placeButton.title = `Add ${aPolygon(placeN)}`;
+    placeButton.setAttribute("aria-label", placeButton.title);
+    for (const btn of placeMenu.children) btn.classList.toggle("active", Number(btn.dataset.n) === placeN);
   }
   rebuildTargets();
 }
 
-for (const btn of polygonGroup.querySelectorAll(".mode-btn[data-n]")) {
-  btn.addEventListener("click", () => setMode({ type: "place", n: parseInt(btn.dataset.n, 10) }));
+// The add tool: one button that places the chosen polygon, and a dropdown
+// of the polygons to choose from.
+function showPlaceMenu(open) {
+  placeMenu.hidden = !open;
+  placeMenuButton.setAttribute("aria-expanded", String(open));
 }
-rebuildTargets();
+
+if (placeButton) {
+  for (const n of START_POLYGONS) {
+    const btn = document.createElement("button");
+    btn.className = "mode-btn icon-btn";
+    btn.dataset.n = n;
+    btn.title = polygonName(n);
+    btn.setAttribute("aria-label", polygonName(n));
+    btn.setAttribute("role", "menuitem");
+    btn.append(polygonIcon(n));
+    btn.addEventListener("click", () => {
+      showPlaceMenu(false);
+      setMode({ type: "place", n });
+    });
+    placeMenu.append(btn);
+  }
+  placeButton.addEventListener("click", () => setMode({ type: "place", n: placeN }));
+  placeMenuButton.addEventListener("click", () => showPlaceMenu(placeMenu.hidden && !joining));
+  document.addEventListener("pointerdown", (e) => {
+    if (!placeMenu.hidden && !e.target.closest(".add-tool")) showPlaceMenu(false);
+  });
+  // Escape closes the menu and nothing else (in join mode it would also
+  // drop the pairs), so this listens ahead of the others.
+  window.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape" || placeMenu.hidden) return;
+    showPlaceMenu(false);
+    e.stopImmediatePropagation();
+  }, true);
+}
+setMode(currentMode);
 
 // Flipping over/under can't be a continuous motion (every crossing would
 // have to pass through itself), so rebuild the strips from the current
@@ -824,7 +909,7 @@ function onPointerUp(e) {
   const { vertexId, cellId } = hits[0].object.userData;
   if (currentMode.type === "join") handleJoinClick(vertexId);
   else if (cellId === undefined) handleTargetClick(vertexId);
-  else if (currentMode.type === "punch") applyEdit("Punch", () => punchAt(cellId), true);
+  else if (currentMode.type === "punch") applyEdit("Flip cell", () => punchAt(cellId), true);
   else if (currentMode.type === "grow") applyEdit("Grow cell", () => resizeCell(cellId, RESIZE_STEP));
   else if (currentMode.type === "shrink") applyEdit("Shrink cell", () => resizeCell(cellId, 1 / RESIZE_STEP));
   else if (currentMode.type === "delete") applyEdit("Delete cell", () => deleteCell(cellId));
@@ -1229,8 +1314,6 @@ function openCutSheets() {
   dialog.showModal();
 }
 
-const START_POLYGONS = [3, 4, 5, 6, 7, 8];
-
 // A regular n-gon resting on a side, centred top to bottom.
 function polygonIcon(n) {
   const angles = Array.from({ length: n }, (_, k) => Math.PI / 2 + Math.PI / n + (2 * Math.PI * k) / n);
@@ -1284,7 +1367,7 @@ function askStartPolygon() {
 }
 
 app.setMenu([
-  { id: "flip", label: "Flip over/under" },
+  { id: "flip", label: "Swap over/under" },
   { id: "reset-view", label: "Reset view" },
   { id: "cut-sheets", label: "Cut sheets\u2026", separatorBefore: true },
   ...START_POLYGONS.map((n, i) => ({ id: `piece-${n}`, label: `Add a loose ${polygonName(n)}`, separatorBefore: i === 0 })),
@@ -1293,7 +1376,7 @@ app.setMenu([
 app.addEventListener("menu-select", (event) => {
   const { id } = event.detail;
   if (id === "flip") {
-    applyEdit("Flip over/under", flipWeave);
+    applyEdit("Swap over/under", flipWeave);
   } else if (id === "reset-view") {
     controls.reset();
   } else if (id === "cut-sheets") {
