@@ -1248,6 +1248,46 @@ if (!("showSaveFilePicker" in globalThis)) {
   };
 }
 
+// <design-app> asks before New or Open throws away unsaved work, with
+// confirm(), which shows the browser's own alert. It awaits the answer, so
+// a confirm() that returns a promise works there: this one asks in a dialog
+// like the page's others. Nothing else here calls confirm(). If
+// <design-app> grows a dialog of its own, this can go.
+function askConfirm(message) {
+  return new Promise((resolve) => {
+    const dialog = document.createElement("dialog");
+    dialog.className = "name-dialog";
+    const form = document.createElement("form");
+    form.method = "dialog";
+    const label = document.createElement("label");
+    label.textContent = message;
+    const buttons = document.createElement("div");
+    buttons.className = "name-buttons";
+    const cancel = document.createElement("button");
+    cancel.type = "button";
+    cancel.textContent = "Cancel";
+    const discard = document.createElement("button");
+    discard.type = "submit";
+    discard.textContent = "Discard";
+    discard.className = "primary";
+    buttons.append(cancel, discard);
+    form.append(label, buttons);
+    dialog.append(form);
+    let answer = false;
+    form.addEventListener("submit", () => (answer = true));
+    cancel.addEventListener("click", () => dialog.close());
+    dialog.addEventListener("close", () => {
+      dialog.remove();
+      resolve(answer);
+    });
+    document.body.append(dialog);
+    dialog.showModal();
+    cancel.focus();
+  });
+}
+
+globalThis.confirm = askConfirm;
+
 // ---------------------------------------------------------------------------
 // Cut sheets: the strips as pieces to cut out of card (see cutSheets.js).
 // A dialog takes the sizes, shows the cut list and how it packs, and offers
